@@ -167,25 +167,42 @@ def load_cached_pnl(account_id: str) -> dict:
 # ============================================================================
 
 def normalize_ib_position(ib_pos: dict) -> dict:
-    """Map IB Gateway response fields to DB column names. Handles missing fields gracefully."""
+    """Map IB Gateway response fields to DB column names. Handles actual IB field structure."""
+    # IB returns contractDesc like "AAPL" or "SPY JUN2026 715 P"
+    # For options, use contractDesc; for stocks, use ticker
+    asset_class = ib_pos.get('assetClass', 'STK')
+    if asset_class == 'OPT':
+        symbol = ib_pos.get('contractDesc', ib_pos.get('ticker', 'UNKNOWN'))
+    else:
+        symbol = ib_pos.get('ticker', ib_pos.get('contractDesc', 'UNKNOWN'))
+
+    # Parse delta/gamma/theta/vega as floats (IB returns them as strings)
+    def safe_float(val):
+        if val is None:
+            return None
+        try:
+            return float(val)
+        except (ValueError, TypeError):
+            return None
+
     return {
         'conid': ib_pos.get('conid', 0),
-        'symbol': ib_pos.get('symbol', ib_pos.get('ticker', 'UNKNOWN')),
-        'type': ib_pos.get('assetClass', ib_pos.get('type', 'STK')),
-        'qty': ib_pos.get('qty', ib_pos.get('position', 0)),
-        'price': ib_pos.get('price', ib_pos.get('mktPrice', 0)),
-        'market_value': ib_pos.get('marketValue', ib_pos.get('mktValue', 0)),
-        'pnl': ib_pos.get('unrealizedPnl', ib_pos.get('ufpl', 0)),
-        'pnl_pct': ib_pos.get('unrealizedPnlPct', ib_pos.get('ufplPct', 0)),
+        'symbol': symbol,
+        'type': asset_class,
+        'qty': ib_pos.get('position', 0),
+        'price': ib_pos.get('mktPrice', 0),
+        'market_value': ib_pos.get('mktValue', 0),
+        'pnl': ib_pos.get('unrealizedPnl', ib_pos.get('realizedPnl', 0)),
+        'pnl_pct': ib_pos.get('unrealizedPnlPct', 0),
         'avg_price': ib_pos.get('avgPrice', ib_pos.get('avgCost')),
-        'delta': ib_pos.get('delta'),
-        'gamma': ib_pos.get('gamma'),
-        'theta': ib_pos.get('theta'),
-        'vega': ib_pos.get('vega'),
-        'iv': ib_pos.get('iv'),
-        'expiry': ib_pos.get('expiry', ib_pos.get('expiredDate')),
-        'underlying': ib_pos.get('underlying', ib_pos.get('undSymbol')),
-        'underlying_conid': ib_pos.get('underlyingConid', ib_pos.get('undConid'))
+        'delta': safe_float(ib_pos.get('delta')),
+        'gamma': safe_float(ib_pos.get('gamma')),
+        'theta': safe_float(ib_pos.get('theta')),
+        'vega': safe_float(ib_pos.get('vega')),
+        'iv': safe_float(ib_pos.get('iv')),
+        'expiry': ib_pos.get('expiry', ib_pos.get('lastTradingDay')),
+        'underlying': ib_pos.get('undSym', ib_pos.get('undComp')),
+        'underlying_conid': ib_pos.get('undConid')
     }
 
 def reconcile_positions(db_positions, ib_positions, account_id, db):

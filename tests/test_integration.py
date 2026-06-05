@@ -14,38 +14,48 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from main import reconcile_positions, normalize_ib_position
 
-# Mock IB position responses (realistic field names from IB Gateway)
+# Mock IB position responses (actual field names from IB Gateway)
 MOCK_IB_POSITIONS = [
     {
         "conid": 265598,
-        "symbol": "AAPL",
+        "ticker": "AAPL",
+        "contractDesc": "AAPL",
         "assetClass": "STK",
         "position": 10,
         "mktPrice": 150.50,
         "mktValue": 1505.00,
-        "ufpl": 50.00,
-        "ufplPct": 3.43,
+        "unrealizedPnl": 50.00,
+        "unrealizedPnlPct": 3.43,
         "avgCost": 145.00,
-        "ticker": "AAPL"
+        "avgPrice": 145.00,
+        "currency": "USD",
+        "name": "Apple Inc",
+        "type": ""
     },
     {
         "conid": 756733,
-        "symbol": "SPY 250620 C450",
+        "ticker": "SPY",
+        "contractDesc": "SPY JUN2025 450 C",
         "assetClass": "OPT",
         "position": 2,
         "mktPrice": 5.50,
         "mktValue": 1100.00,
-        "ufpl": 200.00,
-        "ufplPct": 22.22,
+        "unrealizedPnl": 200.00,
+        "unrealizedPnlPct": 22.22,
         "avgCost": 4.50,
-        "delta": 0.65,
-        "gamma": 0.02,
-        "theta": -0.08,
-        "vega": 0.12,
-        "iv": 0.28,
+        "avgPrice": 4.50,
+        "delta": "0.65",
+        "gamma": "0.02",
+        "theta": "-0.08",
+        "vega": "0.12",
+        "iv": "0.28",
         "expiry": "20250620",
-        "undSymbol": "SPY",
-        "undConid": 756031
+        "lastTradingDay": "20250620",
+        "putOrCall": "C",
+        "strike": 450,
+        "undSym": "SPY",
+        "undConid": 756031,
+        "currency": "USD"
     }
 ]
 
@@ -56,7 +66,8 @@ def test_normalize_ib_position():
     for ib_pos in MOCK_IB_POSITIONS:
         try:
             norm = normalize_ib_position(ib_pos)
-            print(f"  [OK] Normalized {ib_pos['symbol']}")
+            display_name = ib_pos.get('contractDesc', ib_pos.get('ticker', 'UNKNOWN'))
+            print(f"  [OK] Normalized {display_name}")
             print(f"    - conid: {norm['conid']}")
             print(f"    - symbol: {norm['symbol']}")
             print(f"    - qty: {norm['qty']}")
@@ -64,7 +75,10 @@ def test_normalize_ib_position():
             print(f"    - market_value: {norm['market_value']}")
             print(f"    - type: {norm['type']}")
         except Exception as e:
-            print(f"  [FAIL] Failed to normalize {ib_pos.get('symbol', 'UNKNOWN')}: {e}")
+            display_name = ib_pos.get('contractDesc', ib_pos.get('ticker', 'UNKNOWN'))
+            print(f"  [FAIL] Failed to normalize {display_name}: {e}")
+            import traceback
+            traceback.print_exc()
             return False
 
     return True
