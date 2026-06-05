@@ -220,6 +220,11 @@ def reconcile_positions(db_positions, ib_positions, account_id, db):
     Returns: (counts_dict, error_str_or_None)
     counts_dict: {'added': int, 'updated': int, 'removed': int}
     """
+    # Safety check: never soft-delete if IB returns 0 positions (likely auth/connection issue)
+    if not ib_positions:
+        logger.warning(f"IB returned 0 positions for account {account_id}. Skipping reconciliation to prevent data loss.")
+        return {'added': 0, 'updated': 0, 'removed': 0}, None
+
     db_conids = {int(p['conid']) for p in db_positions if not p['is_closed']}
     ib_conids = {p.get('conid', p.get('id', 0)) for p in ib_positions}
 
