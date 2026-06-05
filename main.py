@@ -167,25 +167,25 @@ def load_cached_pnl(account_id: str) -> dict:
 # ============================================================================
 
 def normalize_ib_position(ib_pos: dict) -> dict:
-    """Map IB Gateway response fields to DB column names."""
+    """Map IB Gateway response fields to DB column names. Handles missing fields gracefully."""
     return {
-        'conid': ib_pos['conid'],
-        'symbol': ib_pos['symbol'],
-        'type': ib_pos['type'],
-        'qty': ib_pos['qty'],
-        'price': ib_pos['price'],
-        'market_value': ib_pos['marketValue'],
-        'pnl': ib_pos['unrealizedPnl'],
-        'pnl_pct': ib_pos['unrealizedPnlPct'],
-        'avg_price': ib_pos.get('avgPrice'),
+        'conid': ib_pos.get('conid', 0),
+        'symbol': ib_pos.get('symbol', ib_pos.get('ticker', 'UNKNOWN')),
+        'type': ib_pos.get('assetClass', ib_pos.get('type', 'STK')),
+        'qty': ib_pos.get('qty', ib_pos.get('position', 0)),
+        'price': ib_pos.get('price', ib_pos.get('mktPrice', 0)),
+        'market_value': ib_pos.get('marketValue', ib_pos.get('mktValue', 0)),
+        'pnl': ib_pos.get('unrealizedPnl', ib_pos.get('ufpl', 0)),
+        'pnl_pct': ib_pos.get('unrealizedPnlPct', ib_pos.get('ufplPct', 0)),
+        'avg_price': ib_pos.get('avgPrice', ib_pos.get('avgCost')),
         'delta': ib_pos.get('delta'),
         'gamma': ib_pos.get('gamma'),
         'theta': ib_pos.get('theta'),
         'vega': ib_pos.get('vega'),
         'iv': ib_pos.get('iv'),
-        'expiry': ib_pos.get('expiry'),
-        'underlying': ib_pos.get('underlying'),
-        'underlying_conid': ib_pos.get('underlyingConid')
+        'expiry': ib_pos.get('expiry', ib_pos.get('expiredDate')),
+        'underlying': ib_pos.get('underlying', ib_pos.get('undSymbol')),
+        'underlying_conid': ib_pos.get('underlyingConid', ib_pos.get('undConid'))
     }
 
 def reconcile_positions(db_positions, ib_positions, account_id, db):
@@ -570,9 +570,15 @@ async def refresh_positions(id: str, full_history: bool = False):
         ).fetchall()
 
         # Reconcile using transaction wrapper
+        logger.info(f"Reconciling {len(ib_positions)} IB positions for account {id}")
+        for idx, pos in enumerate(ib_positions[:3]):
+            logger.info(f"Sample IB position {idx}: {list(pos.keys())[:5]}")
+
         counts, error = reconcile_positions(db_positions, ib_positions, id, db)
 
         if error:
+            logger.error(f"Reconciliation error for {id}: {error}")
+            logger.error(f"IB positions sample: {ib_positions[0] if ib_positions else 'empty'}")
             raise HTTPException(status_code=500, detail=f"Sync failed: {error}")
 
         # Fetch updated positions for response
