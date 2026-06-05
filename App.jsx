@@ -547,6 +547,7 @@ function DeltaSummary({ positions }) {
 // ── Main App ──────────────────────────────────────────────────────────────────
 
 export default function App() {
+  // Existing state
   const [connected, setConnected] = useState(false);
   const [authenticated, setAuthenticated] = useState(false);
   const [usingMock, setUsingMock] = useState(false);
@@ -559,10 +560,32 @@ export default function App() {
   const [loading, setLoading] = useState(true);
   const [activeTab, setActiveTab] = useState("all");
   const [refreshing, setRefreshing] = useState(false);
+
+  // Offline-first state
+  const [lastSynced, setLastSynced] = useState(null);
+  const [isFresh, setIsFresh] = useState(false);
+  const [openCount, setOpenCount] = useState(0);
+  const [closedCount, setClosedCount] = useState(0);
+
+  // Modal and toast state
+  const [modalVisible, setModalVisible] = useState(false);
+  const [modalContent, setModalContent] = useState(null);
+  const [toast, setToast] = useState(null);
+
   const esRef = useRef(null);
   const tickleRef = useRef(null);
-
   const retryRef = useRef(null);
+
+  // Helper functions
+  function showModal(title, message, { buttons = [] } = {}) {
+    setModalContent({ title, message, buttons });
+    setModalVisible(true);
+  }
+
+  function showToast(message, type = 'info') {
+    setToast({ message, type });
+    setTimeout(() => setToast(null), 4000);
+  }
 
   const init = useCallback(async () => {
     setLoading(true);
@@ -597,7 +620,26 @@ export default function App() {
         const accts = await acctRes.json();
         if (Array.isArray(accts) && accts.length) {
           setAccounts(accts);
-          setSelectedAccount(accts[0].accountId ?? accts[0].id ?? "");
+          const accountId = accts[0].accountId ?? accts[0].id ?? "";
+          setSelectedAccount(accountId);
+
+          // Load from DB first (offline-first)
+          try {
+            const cached = await fetch(`${API}/account/${accountId}/positions/cached`);
+            if (cached.ok) {
+              const data = await cached.json();
+              setPositions(data.positions || []);
+              setLastSynced(data.last_synced);
+              setIsFresh(data.is_fresh);
+              setOpenCount(data.open_count);
+              setClosedCount(data.closed_count);
+            }
+          } catch (e) {
+            console.warn('Could not load cached positions:', e);
+          }
+
+          // Open SSE stream for live updates
+          openStream(accountId, () => setRefreshing(false));
         }
       } catch {
         setError("Could not load accounts — retrying on next refresh.");
@@ -647,11 +689,118 @@ export default function App() {
     openStream(selectedAccount, () => setRefreshing(false));
   }, [selectedAccount, usingMock, openStream]);
 
+  const retryCountRef = useRef(0);
+  const MAX_RETRIES = 5;
+
+  const handleRefresh = useCallback(async () => {
+    if (!selectedAccount) return;
+    setRefreshing(true);
+    try {
+      const syncResp = await fetch(`${API}/account/${selectedAccount}/refresh`, {
+        method: 'POST',
+        credentials: 'include'
+      });
+
+      // IB session expired — show login modal
+      if (syncResp.status === 401) {
+        showModal(
+          'IB Session Expired',
+          'Please log in to Interactive Brokers to continue.',
+          {
+            buttons: [
+              {
+                label: 'Open Gateway Login',
+                onClick: () => {
+                  window.open('https://localhost:5000/v1/api/auth/login', 'ib_login', 'width=600,height=700');
+                  sessionStorage.setItem('ib_login_pending', 'true');
+                }
+              },
+              { label: 'Cancel', onClick: () => {} }
+            ]
+          }
+        );
+        return;
+      }
+
+      // Sync in progress — retry after delay (max 5 times)
+      if (syncResp.status === 409) {
+        if (retryCountRef.current < MAX_RETRIES) {
+          retryCountRef.current++;
+          showToast('Sync in progress. Retrying...', 'info');
+          setTimeout(() => handleRefresh(), 2000);
+        } else {
+          showToast('Sync stuck. Please try again manually.', 'error');
+          retryCountRef.current = 0;
+        }
+        return;
+      }
+
+      // Reset retry count on successful response
+      retryCountRef.current = 0;
+
+      // Account not found
+      if (syncResp.status === 404) {
+        showToast('Account not found. Please refresh the page.', 'error');
+        return;
+      }
+
+      // Permission denied
+      if (syncResp.status === 403) {
+        showToast('You do not have access to this account.', 'error');
+        return;
+      }
+
+      // Sync failed
+      if (syncResp.status === 500) {
+        const err = await syncResp.json();
+        showToast(`Sync failed: ${err.detail}. No changes applied. Please try again.`, 'error');
+        return;
+      }
+
+      // IB Gateway unavailable
+      if (syncResp.status === 503) {
+        showToast('IB Gateway unavailable. Using cached data.', 'warning');
+        return;
+      }
+
+      // Other errors
+      if (!syncResp.ok) {
+        throw new Error(`Sync failed: ${syncResp.statusText}`);
+      }
+
+      // Success: update UI
+      const { positions: newPositions, added, updated, removed, last_synced } = await syncResp.json();
+
+      setPositions(newPositions || []);
+      setLastSynced(last_synced);
+      setIsFresh(true);
+
+      // Clear login pending flag
+      sessionStorage.removeItem('ib_login_pending');
+
+      // Toast notification
+      showToast(`Synced: +${added} added, ${updated} updated, ${removed} removed`, 'success');
+
+    } catch (error) {
+      showToast(`Sync failed: ${error.message}`, 'error');
+    } finally {
+      setRefreshing(false);
+    }
+  }, [selectedAccount]);
+
   useEffect(() => {
     if (usingMock) return;
     tickleRef.current = setInterval(() => fetch(`${API}/auth/tickle`, { method: "POST" }), 55000);
     return () => clearInterval(tickleRef.current);
   }, [usingMock]);
+
+  // Auto-retry refresh if user just returned from IB login
+  useEffect(() => {
+    if (sessionStorage.getItem('ib_login_pending') === 'true') {
+      sessionStorage.removeItem('ib_login_pending');
+      handleRefresh();
+    }
+  }, [selectedAccount, handleRefresh]);
 
   const base = pnl?.BASE ?? {};
   const stocks = positions.filter(p => p.assetClass !== "OPT");
@@ -813,6 +962,25 @@ export default function App() {
         .setup-card h3 { font-size:13px; font-weight:600; color:var(--accent); margin-bottom:14px; }
         .setup-card ol { padding-left:18px; line-height:2.2; color:var(--text-dim); font-size:13px; }
         .setup-card code { font-family:var(--font); font-size:12px; background:var(--surface2); padding:2px 7px; border-radius:4px; color:var(--accent); }
+
+        /* Modal overlay */
+        .modal-overlay { position:fixed; inset:0; background:rgba(8,13,22,.7); backdrop-filter:blur(4px); display:flex; align-items:center; justify-content:center; z-index:1000; }
+        .modal { background:var(--surface); border:1px solid var(--border); border-radius:12px; padding:32px; max-width:420px; width:100%; box-shadow:0 20px 60px rgba(0,0,0,.5); }
+        .modal h2 { margin:0 0 12px 0; font-size:18px; color:var(--text); font-family:var(--sans); font-weight:600; }
+        .modal p { margin:0 0 24px 0; font-size:14px; color:var(--text-muted); }
+        .modal-buttons { display:flex; gap:12px; justify-content:flex-end; }
+        .modal-buttons button { padding:10px 20px; border-radius:6px; border:1px solid var(--border); background:var(--surface2); color:var(--text); cursor:pointer; font-size:14px; font-family:var(--sans); transition:all .15s; }
+        .modal-buttons button:first-child { background:var(--accent); color:#080d16; border:none; font-weight:600; }
+        .modal-buttons button:first-child:hover { opacity:.85; }
+        .modal-buttons button:hover { background:var(--surface2); border-color:#3d4d5c; }
+
+        /* Toast notification */
+        .toast { position:fixed; bottom:20px; right:20px; padding:14px 20px; border-radius:6px; font-size:14px; z-index:999; animation:slideIn .3s ease-in-out; font-family:var(--font); }
+        .toast-success { background:#10b981; color:white; }
+        .toast-error { background:#ef4444; color:white; }
+        .toast-warning { background:#f59e0b; color:white; }
+        .toast-info { background:#3b82f6; color:white; }
+        @keyframes slideIn { from { transform:translateX(100%); opacity:0; } to { transform:translateX(0); opacity:1; } }
       `}</style>
 
       <div className="header">
@@ -898,18 +1066,31 @@ export default function App() {
                 <button className={`tab ${activeTab === "stocks" ? "active" : ""}`} onClick={() => setActiveTab("stocks")}>Equities ({stocks.length})</button>
                 <button className={`tab ${activeTab === "options" ? "active" : ""}`} onClick={() => setActiveTab("options")}>Options ({opts.length})</button>
               </div>
-              <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                {lastUpdate && <span className="last-update">Updated {lastUpdate.toLocaleTimeString()} · auto 10m</span>}
+              <div style={{ display: "flex", alignItems: "center", gap: 15 }}>
+                {/* Status bar with freshness indicator */}
+                {!usingMock && (
+                  <div style={{ display: "flex", alignItems: "center", gap: 20, fontSize: 12 }}>
+                    <span style={{ color: isFresh ? "var(--positive)" : "var(--put)" }}>
+                      {isFresh ? "✓ Fresh" : "⚠ Cached"}
+                      {lastSynced && ` · ${new Date(lastSynced).toLocaleTimeString()}`}
+                    </span>
+                    <span style={{ color: "var(--text-muted)", fontFamily: "var(--font)" }}>
+                      {openCount} open {openCount === 1 ? "position" : "positions"}
+                      {closedCount > 0 && ` · ${closedCount} closed`}
+                    </span>
+                  </div>
+                )}
+                {lastUpdate && usingMock && <span className="last-update">Updated {lastUpdate.toLocaleTimeString()} · auto 10m</span>}
                 {usingMock && <span className="last-update" style={{ color: "#a78bfa" }}>Demo data</span>}
                 {!usingMock && (
                   <button
                     className="tab"
-                    onClick={refreshStream}
+                    onClick={handleRefresh}
                     disabled={refreshing}
                     title="Refresh now"
                     style={{ opacity: refreshing ? 0.5 : 1, cursor: refreshing ? "default" : "pointer" }}
                   >
-                    {refreshing ? "Refreshing…" : "↺ Refresh"}
+                    {refreshing ? "Syncing…" : "↺ Refresh"}
                   </button>
                 )}
               </div>
@@ -923,7 +1104,7 @@ export default function App() {
                     <div className="section-title">Equities & ETFs</div>
                   </div>
                 )}
-                <StocksTable positions={positions} />
+                <StocksTable positions={positions.filter(p => !p.is_closed)} />
               </div>
             )}
 
@@ -935,13 +1116,37 @@ export default function App() {
                     <div className="section-title">Options — Greeks</div>
                   </div>
                 )}
-                <OptionsTable positions={positions} accountId={selectedAccount} />
+                <OptionsTable positions={positions.filter(p => !p.is_closed)} accountId={selectedAccount} />
               </div>
             )}
 
           </>
         ) : null}
       </main>
+
+      {/* Modal overlay */}
+      {modalVisible && (
+        <div className="modal-overlay" onClick={() => setModalVisible(false)}>
+          <div className="modal" onClick={e => e.stopPropagation()}>
+            <h2>{modalContent?.title}</h2>
+            <p>{modalContent?.message}</p>
+            <div className="modal-buttons">
+              {modalContent?.buttons?.map((btn, i) => (
+                <button key={i} onClick={() => { btn.onClick?.(); setModalVisible(false); }}>
+                  {btn.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Toast notification */}
+      {toast && (
+        <div className={`toast toast-${toast.type}`}>
+          {toast.message}
+        </div>
+      )}
     </>
   );
 }

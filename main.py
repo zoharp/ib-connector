@@ -10,8 +10,9 @@ import httpx
 import logging
 import sqlite3
 import os
+import threading
 from datetime import datetime
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse, JSONResponse
 from typing import AsyncGenerator, Optional
@@ -19,7 +20,30 @@ from typing import AsyncGenerator, Optional
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
+# Old cache database (SSE fallback)
 DB_PATH = "ib_cache.db"
+
+# New offline-first database
+NEW_DB_PATH = "ib_positions.db"
+
+# Initialize new DB at module load
+from init_db import init_db as init_positions_db
+init_positions_db(NEW_DB_PATH)
+
+def get_db():
+    """Get SQLite connection with Row factory for offline-first DB."""
+    db = sqlite3.connect(NEW_DB_PATH)
+    db.row_factory = sqlite3.Row
+    return db
+
+# Per-account sync lock to prevent concurrent refreshes
+sync_locks: dict[str, threading.Lock] = {}
+
+def get_sync_lock(account_id: str) -> threading.Lock:
+    """Get or create a per-account lock for sync operations."""
+    if account_id not in sync_locks:
+        sync_locks[account_id] = threading.Lock()
+    return sync_locks[account_id]
 
 def init_db():
     """Initialize SQLite cache database."""
@@ -137,6 +161,109 @@ def load_cached_pnl(account_id: str) -> dict:
     except Exception as e:
         logger.warning(f"Failed to load cached P&L: {e}")
     return {}
+
+# ============================================================================
+# OFFLINE-FIRST DATABASE HELPERS
+# ============================================================================
+
+def normalize_ib_position(ib_pos: dict) -> dict:
+    """Map IB Gateway response fields to DB column names."""
+    return {
+        'conid': ib_pos['conid'],
+        'symbol': ib_pos['symbol'],
+        'type': ib_pos['type'],
+        'qty': ib_pos['qty'],
+        'price': ib_pos['price'],
+        'market_value': ib_pos['marketValue'],
+        'pnl': ib_pos['unrealizedPnl'],
+        'pnl_pct': ib_pos['unrealizedPnlPct'],
+        'avg_price': ib_pos.get('avgPrice'),
+        'delta': ib_pos.get('delta'),
+        'gamma': ib_pos.get('gamma'),
+        'theta': ib_pos.get('theta'),
+        'vega': ib_pos.get('vega'),
+        'iv': ib_pos.get('iv'),
+        'expiry': ib_pos.get('expiry'),
+        'underlying': ib_pos.get('underlying'),
+        'underlying_conid': ib_pos.get('underlyingConid')
+    }
+
+def reconcile_positions(db_positions, ib_positions, account_id, db):
+    """
+    Reconcile DB with IB. Uses ACID transaction to ensure consistency.
+    Soft-deletes closed positions instead of hard-deleting them.
+
+    Returns: (counts_dict, error_str_or_None)
+    counts_dict: {'added': int, 'updated': int, 'removed': int}
+    """
+    db_conids = {int(p['conid']) for p in db_positions if not p['is_closed']}
+    ib_conids = {p['conid'] for p in ib_positions}
+
+    counts = {'added': 0, 'updated': 0, 'removed': 0}
+
+    try:
+        db.execute("BEGIN EXCLUSIVE TRANSACTION")
+
+        # UPDATE existing + ADD new
+        for ib_pos in ib_positions:
+            norm_pos = normalize_ib_position(ib_pos)
+            conid = norm_pos['conid']
+
+            if conid in db_conids:
+                db.execute("""
+                    UPDATE positions SET
+                      quantity=?, current_price=?, market_value=?,
+                      pnl=?, pnl_pct=?, avg_price=?,
+                      delta=?, gamma=?, theta=?, vega=?, iv=?,
+                      is_closed=0, closed_at=NULL,
+                      updated_at=CURRENT_TIMESTAMP, synced_at=CURRENT_TIMESTAMP
+                    WHERE conid=? AND account_id=?
+                """, (norm_pos['qty'], norm_pos['price'], norm_pos['market_value'],
+                      norm_pos['pnl'], norm_pos['pnl_pct'], norm_pos['avg_price'],
+                      norm_pos['delta'], norm_pos['gamma'], norm_pos['theta'],
+                      norm_pos['vega'], norm_pos['iv'], conid, account_id))
+                counts['updated'] += 1
+            else:
+                db.execute("""
+                    INSERT INTO positions
+                    (conid, symbol, type, quantity, current_price, market_value,
+                     pnl, pnl_pct, avg_price, delta, gamma, theta, vega, iv,
+                     account_id, expiry_date, underlying_symbol, underlying_conid,
+                     is_closed, synced_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, CURRENT_TIMESTAMP)
+                """, (conid, norm_pos['symbol'], norm_pos['type'], norm_pos['qty'],
+                      norm_pos['price'], norm_pos['market_value'], norm_pos['pnl'],
+                      norm_pos['pnl_pct'], norm_pos['avg_price'],
+                      norm_pos['delta'], norm_pos['gamma'], norm_pos['theta'],
+                      norm_pos['vega'], norm_pos['iv'], account_id,
+                      norm_pos['expiry'], norm_pos['underlying'], norm_pos['underlying_conid']))
+                counts['added'] += 1
+
+        # SOFT-DELETE: positions no longer in IB
+        for db_pos in db_positions:
+            if int(db_pos['conid']) not in ib_conids and not db_pos['is_closed']:
+                db.execute(
+                    "UPDATE positions SET is_closed=1, closed_at=CURRENT_TIMESTAMP WHERE conid=? AND account_id=?",
+                    (db_pos['conid'], account_id)
+                )
+                counts['removed'] += 1
+
+        # Update account sync timestamp
+        db.execute(
+            "UPDATE accounts SET last_sync=CURRENT_TIMESTAMP WHERE account_id=?",
+            (account_id,)
+        )
+
+        db.commit()
+        logger.info(f"Synced {account_id}: +{counts['added']} added, {counts['updated']} updated, {counts['removed']} removed")
+        return counts, None
+
+    except Exception as e:
+        db.rollback()
+        logger.error(f"Sync failed for account {account_id}: {str(e)}")
+        return None, str(e)
+
+# ============================================================================
 
 init_db()
 
@@ -356,6 +483,161 @@ async def stream_positions(account_id: str, request: Request):
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+# ============================================================================
+# NEW OFFLINE-FIRST ENDPOINTS
+# ============================================================================
+
+@app.get("/api/account/{id}/positions/cached")
+async def get_cached_positions(id: str):
+    """Load positions from SQLite DB (cached/offline data).
+    Note: Auth is enforced at the IB Gateway level (localhost:5000).
+    """
+    try:
+        db = get_db()
+
+        # Auto-create account on first access
+        db.execute(
+            "INSERT OR IGNORE INTO accounts (account_id, account_name) VALUES (?, ?)",
+            (id, id)
+        )
+        db.commit()
+
+        # Get account metadata
+        account = db.execute(
+            "SELECT last_sync FROM accounts WHERE account_id = ?", (id,)
+        ).fetchone()
+
+        if not account:
+            raise HTTPException(status_code=404, detail="Account not found")
+
+        # Get open positions only (is_closed = 0)
+        open_positions = db.execute(
+            "SELECT * FROM positions WHERE account_id = ? AND is_closed = 0 ORDER BY symbol ASC",
+            (id,)
+        ).fetchall()
+
+        # Get closed positions count
+        closed_count = db.execute(
+            "SELECT COUNT(*) as count FROM positions WHERE account_id = ? AND is_closed = 1",
+            (id,)
+        ).fetchone()['count']
+
+        last_sync = account['last_sync']
+        is_fresh = False
+        if last_sync:
+            last_sync_time = datetime.fromisoformat(last_sync)
+            is_fresh = (datetime.utcnow() - last_sync_time).total_seconds() < 3600
+
+        return {
+            "positions": [dict(p) for p in open_positions],
+            "last_synced": last_sync,
+            "is_fresh": is_fresh,
+            "open_count": len(open_positions),
+            "closed_count": closed_count
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Failed to load cached positions for {id}: {str(e)}")
+        raise HTTPException(status_code=500, detail="Failed to load positions")
+
+@app.post("/api/account/{id}/refresh")
+async def refresh_positions(id: str, full_history: bool = False):
+    """
+    Reconcile DB with IB Gateway. Atomic operation: either all changes succeed or none.
+    Uses per-account lock to prevent concurrent refreshes.
+    Note: Auth is enforced at the IB Gateway level (localhost:5000).
+    """
+    # Acquire per-account lock
+    lock = get_sync_lock(id)
+    if not lock.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="Sync already in progress for this account")
+
+    try:
+        db = get_db()
+
+        # Fetch from IB (reuse existing function)
+        try:
+            ib_positions = await fetch_positions_with_greeks(id)
+        except Exception as e:
+            logger.error(f"IB fetch failed: {str(e)}")
+            raise HTTPException(status_code=503, detail="IB Gateway unavailable")
+
+        # Fetch current DB state (open positions only)
+        db_positions = db.execute(
+            "SELECT * FROM positions WHERE account_id = ? AND is_closed = 0", (id,)
+        ).fetchall()
+
+        # Reconcile using transaction wrapper
+        counts, error = reconcile_positions(db_positions, ib_positions, id, db)
+
+        if error:
+            raise HTTPException(status_code=500, detail=f"Sync failed: {error}")
+
+        # Fetch updated positions for response
+        query = "SELECT * FROM positions WHERE account_id = ?"
+        params = [id]
+
+        if not full_history:
+            query += " AND is_closed = 0"
+
+        query += " ORDER BY symbol ASC"
+
+        updated_positions = db.execute(query, params).fetchall()
+
+        logger.info(f"Sync completed for {id}: +{counts['added']} added, {counts['updated']} updated, {counts['removed']} removed")
+
+        return {
+            "added": counts['added'],
+            "updated": counts['updated'],
+            "removed": counts['removed'],
+            "positions": [dict(p) for p in updated_positions],
+            "last_synced": datetime.utcnow().isoformat(),
+            "ib_connected": True
+        }
+
+    finally:
+        lock.release()
+
+@app.post("/api/account/{id}/initialize")
+async def initialize_account(id: str):
+    """Create account record if it doesn't exist."""
+    try:
+        db = get_db()
+        db.execute(
+            "INSERT OR IGNORE INTO accounts (account_id, account_name) VALUES (?, ?)",
+            (id, id)
+        )
+        db.commit()
+
+        return {"account_id": id, "initialized": True}
+    except Exception as e:
+        logger.error(f"Failed to initialize account {id}: {str(e)}")
+        raise HTTPException(status_code=500, detail="Failed to initialize account")
+
+@app.get("/api/ib/status")
+async def ib_status():
+    """Check IB Gateway authentication status."""
+    try:
+        client = get_client()
+        response = await client.get(f"{IB_BASE}/iserver/auth/status")
+        data = response.json()
+
+        return {
+            "authenticated": data.get('authenticated', False),
+            "account": data.get('accountId'),
+            "needs_login": not data.get('authenticated', False)
+        }
+    except Exception as e:
+        logger.error(f"IB status check failed: {str(e)}")
+        return {
+            "authenticated": False,
+            "account": None,
+            "needs_login": True
+        }
+
+# ============================================================================
 
 @app.get("/health")
 async def health():
