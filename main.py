@@ -197,7 +197,7 @@ def reconcile_positions(db_positions, ib_positions, account_id, db):
     counts_dict: {'added': int, 'updated': int, 'removed': int}
     """
     db_conids = {int(p['conid']) for p in db_positions if not p['is_closed']}
-    ib_conids = {p['conid'] for p in ib_positions}
+    ib_conids = {p.get('conid', p.get('id', 0)) for p in ib_positions}
 
     counts = {'added': 0, 'updated': 0, 'removed': 0}
 
@@ -205,9 +205,19 @@ def reconcile_positions(db_positions, ib_positions, account_id, db):
         db.execute("BEGIN EXCLUSIVE TRANSACTION")
 
         # UPDATE existing + ADD new
-        for ib_pos in ib_positions:
-            norm_pos = normalize_ib_position(ib_pos)
-            conid = norm_pos['conid']
+        for idx, ib_pos in enumerate(ib_positions):
+            try:
+                norm_pos = normalize_ib_position(ib_pos)
+            except Exception as e:
+                logger.error(f"Failed to normalize position {idx}: {str(e)}")
+                logger.error(f"IB position keys: {list(ib_pos.keys())}")
+                logger.error(f"IB position: {ib_pos}")
+                raise
+
+            conid = norm_pos.get('conid')
+            if not conid:
+                logger.error(f"Position {idx} has no conid: {norm_pos}")
+                continue
 
             if conid in db_conids:
                 db.execute("""
@@ -560,6 +570,10 @@ async def refresh_positions(id: str, full_history: bool = False):
         # Fetch from IB (reuse existing function)
         try:
             ib_positions = await fetch_positions_with_greeks(id)
+            if ib_positions:
+                logger.info(f"IB returned {len(ib_positions)} positions")
+                logger.info(f"Sample IB position keys: {list(ib_positions[0].keys())}")
+                logger.info(f"Sample IB position: {json.dumps(ib_positions[0], default=str)[:500]}")
         except Exception as e:
             logger.error(f"IB fetch failed: {str(e)}")
             raise HTTPException(status_code=503, detail="IB Gateway unavailable")
