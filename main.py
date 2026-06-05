@@ -168,13 +168,20 @@ def load_cached_pnl(account_id: str) -> dict:
 
 def normalize_ib_position(ib_pos: dict) -> dict:
     """Map IB Gateway response fields to DB column names. Handles actual IB field structure."""
+    if not isinstance(ib_pos, dict):
+        raise ValueError(f"Expected dict position, got {type(ib_pos).__name__}")
+
     # IB returns contractDesc like "AAPL" or "SPY JUN2026 715 P"
     # For options, use contractDesc; for stocks, use ticker
     asset_class = ib_pos.get('assetClass', 'STK')
     if asset_class == 'OPT':
-        symbol = ib_pos.get('contractDesc', ib_pos.get('ticker', 'UNKNOWN'))
+        symbol = ib_pos.get('contractDesc', ib_pos.get('ticker'))
     else:
-        symbol = ib_pos.get('ticker', ib_pos.get('contractDesc', 'UNKNOWN'))
+        symbol = ib_pos.get('ticker', ib_pos.get('contractDesc'))
+
+    # Validate required fields exist
+    if not symbol:
+        raise ValueError(f"Cannot determine symbol for conid {ib_pos.get('conid')}: contractDesc={ib_pos.get('contractDesc')}, ticker={ib_pos.get('ticker')}")
 
     # Parse delta/gamma/theta/vega as floats (IB returns them as strings)
     def safe_float(val):
@@ -237,34 +244,44 @@ def reconcile_positions(db_positions, ib_positions, account_id, db):
                 continue
 
             if conid in db_conids:
-                db.execute("""
-                    UPDATE positions SET
-                      quantity=?, current_price=?, market_value=?,
-                      pnl=?, pnl_pct=?, avg_price=?,
-                      delta=?, gamma=?, theta=?, vega=?, iv=?,
-                      is_closed=0, closed_at=NULL,
-                      updated_at=CURRENT_TIMESTAMP, synced_at=CURRENT_TIMESTAMP
-                    WHERE conid=? AND account_id=?
-                """, (norm_pos['qty'], norm_pos['price'], norm_pos['market_value'],
-                      norm_pos['pnl'], norm_pos['pnl_pct'], norm_pos['avg_price'],
-                      norm_pos['delta'], norm_pos['gamma'], norm_pos['theta'],
-                      norm_pos['vega'], norm_pos['iv'], conid, account_id))
-                counts['updated'] += 1
+                try:
+                    db.execute("""
+                        UPDATE positions SET
+                          quantity=?, current_price=?, market_value=?,
+                          pnl=?, pnl_pct=?, avg_price=?,
+                          delta=?, gamma=?, theta=?, vega=?, iv=?,
+                          is_closed=0, closed_at=NULL,
+                          updated_at=CURRENT_TIMESTAMP, synced_at=CURRENT_TIMESTAMP
+                        WHERE conid=? AND account_id=?
+                    """, (norm_pos['qty'], norm_pos['price'], norm_pos['market_value'],
+                          norm_pos['pnl'], norm_pos['pnl_pct'], norm_pos['avg_price'],
+                          norm_pos['delta'], norm_pos['gamma'], norm_pos['theta'],
+                          norm_pos['vega'], norm_pos['iv'], conid, account_id))
+                    counts['updated'] += 1
+                except Exception as e:
+                    logger.error(f"UPDATE failed for conid {conid}: {str(e)}")
+                    logger.error(f"Normalized position: {norm_pos}")
+                    raise
             else:
-                db.execute("""
-                    INSERT INTO positions
-                    (conid, symbol, type, quantity, current_price, market_value,
-                     pnl, pnl_pct, avg_price, delta, gamma, theta, vega, iv,
-                     account_id, expiry_date, underlying_symbol, underlying_conid,
-                     is_closed, synced_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, CURRENT_TIMESTAMP)
-                """, (conid, norm_pos['symbol'], norm_pos['type'], norm_pos['qty'],
-                      norm_pos['price'], norm_pos['market_value'], norm_pos['pnl'],
-                      norm_pos['pnl_pct'], norm_pos['avg_price'],
-                      norm_pos['delta'], norm_pos['gamma'], norm_pos['theta'],
-                      norm_pos['vega'], norm_pos['iv'], account_id,
-                      norm_pos['expiry'], norm_pos['underlying'], norm_pos['underlying_conid']))
-                counts['added'] += 1
+                try:
+                    db.execute("""
+                        INSERT INTO positions
+                        (conid, symbol, type, quantity, current_price, market_value,
+                         pnl, pnl_pct, avg_price, delta, gamma, theta, vega, iv,
+                         account_id, expiry_date, underlying_symbol, underlying_conid,
+                         is_closed, synced_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, CURRENT_TIMESTAMP)
+                    """, (conid, norm_pos['symbol'], norm_pos['type'], norm_pos['qty'],
+                          norm_pos['price'], norm_pos['market_value'], norm_pos['pnl'],
+                          norm_pos['pnl_pct'], norm_pos['avg_price'],
+                          norm_pos['delta'], norm_pos['gamma'], norm_pos['theta'],
+                          norm_pos['vega'], norm_pos['iv'], account_id,
+                          norm_pos['expiry'], norm_pos['underlying'], norm_pos['underlying_conid']))
+                    counts['added'] += 1
+                except Exception as e:
+                    logger.error(f"INSERT failed for conid {conid}: {str(e)}")
+                    logger.error(f"Normalized position: {norm_pos}")
+                    raise
 
         # SOFT-DELETE: positions no longer in IB
         for db_pos in db_positions:
@@ -287,7 +304,10 @@ def reconcile_positions(db_positions, ib_positions, account_id, db):
 
     except Exception as e:
         db.rollback()
-        logger.error(f"Sync failed for account {account_id}: {str(e)}")
+        import traceback
+        tb = traceback.format_exc()
+        logger.error(f"Sync failed for account {account_id}: {type(e).__name__}: {str(e)}")
+        logger.error(f"Traceback:\n{tb}")
         return None, str(e)
 
 # ============================================================================
@@ -610,7 +630,7 @@ async def refresh_positions(id: str, full_history: bool = False):
         if error:
             logger.error(f"Reconciliation error for {id}: {error}")
             logger.error(f"IB positions sample: {ib_positions[0] if ib_positions else 'empty'}")
-            raise HTTPException(status_code=500, detail=f"Sync failed: {error}")
+            raise HTTPException(status_code=500, detail=f"Sync failed: {error}. Check that you're using the correct IB account.")
 
         # Fetch updated positions for response
         query = "SELECT * FROM positions WHERE account_id = ?"
