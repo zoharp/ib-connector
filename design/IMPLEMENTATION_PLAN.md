@@ -1,5 +1,10 @@
 # Implementation Plan: Offline-First IB Dashboard
 
+> **Status (reviewed 2026-10-09): executed — kept for history.** Steps 1–3 were carried out;
+> the checklist below was never ticked. For where the code differs from this plan (no 403s,
+> schema v2, the zero-position guard, `/api/accounts/local`), see the status note at the top of
+> [offline-first-sync.md](offline-first-sync.md) and [CLAUDE.md](../CLAUDE.md).
+
 ## Executive Summary
 
 Convert the IB Dashboard from SSE-first (live streaming) to **DB-first (offline)** architecture. Users load positions immediately from SQLite on app mount. A manual "Refresh" button syncs with IB Gateway, reconciles changes (add/update/soft-delete), and writes to DB. All changes are ACID-transactional.

@@ -1,10 +1,15 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 
-const API = "http://localhost:8000/api";
+// Dev (vite on :5173) talks to the backend cross-origin; the production build is
+// served by FastAPI itself on :8000, so a same-origin relative path is correct there.
+// Override with VITE_API_BASE in .env if the backend lives elsewhere.
+const API = import.meta.env.VITE_API_BASE
+  || (import.meta.env.DEV ? "http://localhost:8000/api" : "/api");
 
 const fmt = (n, d = 2) => n == null ? "—" : Number(n).toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
 const fmtCurrency = (n) => n == null ? "—" : new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" }).format(n);
 const fmtPct = (n) => n == null ? "—" : `${n >= 0 ? "+" : ""}${fmt(n)}%`;
+const fmtQty = (n) => n == null ? "—" : fmt(n, Number.isInteger(Number(n)) ? 0 : 2);
 const fmtGreek = (n) => n == null ? "—" : fmt(Number(n), 4);
 const colorClass = (n) => n > 0 ? "positive" : n < 0 ? "negative" : "neutral";
 
@@ -125,7 +130,7 @@ function StocksTable({ positions }) {
               <tr key={i}>
                 <td className="symbol">{p.contractDesc}</td>
                 <td><span className="badge-type">{p.assetClass}</span></td>
-                <td className={`right mono ${p.position < 0 ? "negative" : ""}`}>{fmt(p.position, 0)}</td>
+                <td className={`right mono ${p.position < 0 ? "negative" : ""}`}>{fmtQty(p.position)}</td>
                 <td className="right mono">{fmtCurrency(p.avgCost)}</td>
                 <td className="right mono">{fmtCurrency(p.mktPrice)}</td>
                 <td className="right mono">{fmtCurrency(p.mktValue)}</td>
@@ -173,6 +178,67 @@ function normalizeIV(iv) {
   const n = Number(String(iv).replace('%', '').trim());
   if (isNaN(n) || n === 0) return null;
   return n > 1 ? n / 100 : n;
+}
+
+// The backend stores naive UTC ("2026-10-09 12:00:00" or "...T12:00:00.123").
+// Without a zone suffix the browser would read it as local time.
+function parseUtc(ts) {
+  if (!ts) return null;
+  const s = String(ts).trim().replace(" ", "T");
+  const d = new Date(/([zZ]|[+-]\d\d:?\d\d)$/.test(s) ? s : s + "Z");
+  return isNaN(d) ? null : d;
+}
+
+// OCC option code, e.g. "META  260618P00580000" (IB puts it in brackets in contractDesc)
+function parseOcc(desc) {
+  const m = /([A-Z.]{1,6})\s*(\d{6})([CP])(\d{8})/.exec(desc ?? "");
+  if (!m) return null;
+  return { underlying: m[1], expiry: "20" + m[2], right: m[3], strike: Number(m[4]) / 1000 };
+}
+
+// IB's live payload (SSE stream) names the underlying `undSym`; DB rows and mocks use
+// `underlyingSymbol`. Fall back to the OCC code, then the first word of the description.
+function underlyingOf(p) {
+  return p.underlyingSymbol || p.undSym || parseOcc(p.contractDesc)?.underlying
+    || p.contractDesc?.trim().split(/\s+/)[0] || "?";
+}
+
+// /cached and /refresh return DB rows (symbol, type, quantity, …) plus `raw`, the IB
+// payload stored at the last sync. The tables read IB's field names, so map DB rows to
+// that shape. Rows that already have IB's shape (SSE stream, mock data) pass through.
+function toView(r) {
+  if (!r || r.assetClass) return r;
+  const raw = r.raw || {};
+  const type = raw.assetClass ?? r.type;
+  const occ = type === "OPT" ? parseOcc(raw.contractDesc ?? r.symbol) : null;
+  const num = (v) => (v == null || v === "" ? null : Number(v));
+  return {
+    ...raw,
+    conid: r.conid,
+    contractDesc: raw.contractDesc ?? r.symbol,
+    assetClass: type,
+    position: r.quantity,
+    mktPrice: raw.mktPrice ?? r.current_price,
+    mktValue: raw.mktValue ?? r.market_value,
+    // IB's avgCost for options is per contract (avgPrice × 100); avg_price is per share
+    avgCost: raw.avgCost ?? (r.avg_price != null && type === "OPT" ? r.avg_price * 100 : r.avg_price),
+    unrealizedPnl: raw.unrealizedPnl ?? r.pnl,
+    realizedPnl: raw.realizedPnl ?? null,
+    dailyPnl: raw.dailyPnl ?? null,
+    delta: num(r.delta ?? raw.delta),
+    gamma: num(r.gamma ?? raw.gamma),
+    theta: num(r.theta ?? raw.theta),
+    vega: num(r.vega ?? raw.vega),
+    iv: r.iv ?? raw.iv ?? null,
+    expiry: raw.expiry ?? r.expiry_date ?? occ?.expiry,
+    putOrCall: raw.putOrCall ?? occ?.right,
+    strike: num(raw.strike) || occ?.strike || null,
+    underlyingSymbol: raw.underlyingSymbol ?? raw.undSym ?? r.underlying_symbol ?? occ?.underlying,
+    underlyingPrice: raw.underlyingPrice ?? null,
+    // market_cap is computed on every /cached read (SEC shares × stored price), so prefer it
+    marketCap: r.market_cap ?? raw.marketCap ?? null,
+    is_closed: !!r.is_closed,
+  };
 }
 
 function calcMultiplier(legs) {
@@ -237,6 +303,13 @@ function legRisk(p) {
 }
 
 const strategyExposure = (strategy, legs) => {
+  if (legs.length === 1) {
+    // Short: assignment notional (strike × 100 × qty). Long: premium paid = max loss.
+    const p = legs[0];
+    if (p.position < 0) return Math.abs(p.position) * Math.abs(Number(p.strike) || 0) * 100;
+    const cost = Math.abs(p.position) * Math.abs(Number(p.avgCost) || 0);
+    return cost || Math.abs(p.mktValue ?? 0);
+  }
   if (strategy === "Iron Condor") {
     const puts = legs.filter(l => l.putOrCall === "P");
     const calls = legs.filter(l => l.putOrCall === "C");
@@ -307,15 +380,18 @@ function OptionsTable({ positions, accountId }) {
     if (!opts.length) return;
     fetch(`${API}/account/${accountId}/trades`).then(r => r.ok ? r.json() : []).then(data => {
       if (!Array.isArray(data)) return;
-      console.log("RAW TRADES SAMPLE:", data[0]);
       const map = {};
       data.forEach(t => {
         const key = t.conid ?? t.conidEx ?? t.contract_id;
-        if (!key) return;
-        const time = t.trade_time_r ?? t.tradeDate ?? t.trade_time;
-        if (time) map[String(key)] = time;
+        if (!key || (t.account && t.account !== accountId)) return;
+        // trade_time_r is epoch ms; trade_time is "YYYYMMDD-HH:MM:SS" in UTC
+        const m = /^(\d{4})(\d\d)(\d\d)-(\d\d:\d\d:\d\d)$/.exec(t.trade_time ?? "");
+        const time = Number(t.trade_time_r) || (m ? Date.parse(`${m[1]}-${m[2]}-${m[3]}T${m[4]}Z`) : null);
+        if (!time) return;
+        // Keep the earliest fill — that's when the position was opened (within IB's window)
+        const k = String(key);
+        if (!map[k] || time < map[k]) map[k] = time;
       });
-      console.log("TRADE MAP KEYS:", Object.keys(map).slice(0, 5));
       setTrades(map);
     }).catch(() => {});
   // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -326,7 +402,7 @@ function OptionsTable({ positions, accountId }) {
   // Group by sym + expiry, but only merge legs that form a valid strategy
   // (must have at least one long AND one short leg — no grouping of same-direction legs)
   const rawGroups = opts.reduce((acc, p) => {
-    const sym = p.underlyingSymbol ?? p.contractDesc?.slice(0, 6)?.trim() ?? "?";
+    const sym = underlyingOf(p);
     const key = `${sym}|${p.expiry ?? ""}`;
     if (!acc[key]) acc[key] = { sym, key, legs: [] };
     acc[key].legs.push(p);
@@ -420,7 +496,7 @@ function OptionsTable({ positions, accountId }) {
               const rep         = legs[0];
               const expLabel    = fmtExpiry(rep.expiry);
               const dte         = daysToExpiry(rep.expiry);
-              const strikes     = [...new Set(legs.map(p => p.strike).filter(Boolean))].sort((a,b)=>a-b).map(s=>`$${fmt(s,0)}`).join(" / ");
+              const strikes     = [...new Set(legs.map(p => Number(p.strike)).filter(Boolean))].sort((a,b)=>a-b).map(s=>`$${fmt(s,0)}`).join(" / ");
               const multiLeg    = legs.length > 1;
               const col         = isCollapsed(key);
 
@@ -438,9 +514,14 @@ function OptionsTable({ positions, accountId }) {
                 const legDte      = daysToExpiry(p.expiry);
                 const risk        = legRisk(p);
                 const rawOpen     = trades[String(p.conid)];
-                const openDate    = rawOpen ? (() => { const d = new Date(rawOpen); const p = n => String(n).padStart(2,"0"); return `${p(d.getDate())}/${p(d.getMonth()+1)}/${d.getFullYear()} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`; })() : "";
+                const openDate    = rawOpen ? (() => { const d = new Date(rawOpen); const p = n => String(n).padStart(2,"0"); return `${p(d.getDate())}/${p(d.getMonth()+1)}/${d.getFullYear()} ${p(d.getHours())}:${p(d.getMinutes())}`; })() : "";
                 const value       = !isChild && p.position < 0 ? (p.unrealizedPnl ?? 0) - (p.mktValue ?? 0) : null;
-                const pctProfit   = null;
+                // Standalone legs only (child legs show — per the multi-leg column rule).
+                // Short: max profit / exposure, like the group row. Long: unrealized P&L / premium paid.
+                const exposure    = isChild ? null : strategyExposure(strategy, [p]);
+                const pctProfit   = isChild || !exposure ? null
+                  : p.position < 0 ? (value / exposure) * 100
+                  : ((p.unrealizedPnl ?? 0) / exposure) * 100;
                 return (
                   <tr key={`${key}-${i}`} className={`${isChild ? "leg-row" : ""} ${p.position < 0 ? "short-row" : ""}`}>
                     <td />
@@ -451,14 +532,14 @@ function OptionsTable({ positions, accountId }) {
                     <td><span className={`badge-pc ${isCall ? "call" : "put"}`}>{isCall ? "CALL" : "PUT"}</span></td>
                     <td><span className="mono" style={{ fontSize: 12 }}>{fmtExpiry(p.expiry)}</span></td>
                     <td className="right">{legDte != null ? <span className={`dte ${legDte <= 7 ? "dte-hot" : legDte <= 30 ? "dte-warm" : ""}`}>{legDte}d</span> : "—"}</td>
-                    <td className={`right mono ${p.position < 0 ? "negative" : ""}`}>{fmt(p.position, 0)}</td>
-                    <td className="right mono">{p.strike ? `$${fmt(p.strike, 0)}` : "—"}</td>
+                    <td className={`right mono ${p.position < 0 ? "negative" : ""}`}>{fmtQty(p.position)}</td>
+                    <td className="right mono">{Number(p.strike) ? `$${fmt(p.strike, Number.isInteger(Number(p.strike)) ? 0 : 2)}` : "—"}</td>
                     <td className="right mono" style={{ color: "var(--text-dim)" }}>{p.underlyingPrice ? fmtCurrency(p.underlyingPrice) : "—"}</td>
                     <td className="right mono">{fmtCurrency(p.mktValue)}</td>
                     <td className={`right mono ${colorClass(p.unrealizedPnl)}`}>{fmtCurrency(p.unrealizedPnl)}</td>
                     <td className="right mono positive">{value != null ? fmtCurrency(value) : "—"}</td>
-                    <td className="right mono" style={{ color: "var(--text-dim)" }}>—</td>
-                    <td className="right mono neutral">—</td>
+                    <td className="right mono" style={{ color: "var(--text-dim)" }}>{exposure ? fmtCurrency(exposure) : "—"}</td>
+                    <td className={`right mono ${pctProfit != null ? colorClass(pctProfit) : "neutral"}`}>{pctProfit != null ? fmt(pctProfit, 1) + "%" : "—"}</td>
                     <td className="right"><DeltaBar delta={p.delta} position={p.position} /></td>
                     <td className={`right mono ${p.theta != null ? "negative" : ""}`}>{fmtGreek(p.theta)}</td>
                     <td style={{ color: "var(--text-muted)", fontSize: 11, fontFamily: "var(--font)" }}>{openDate || "—"}</td>
@@ -510,36 +591,268 @@ function OptionsTable({ positions, accountId }) {
   );
 }
 
-// Net delta summary card
+// Net delta summary card — per underlying, how many shares the options behave like
 function DeltaSummary({ positions }) {
-  const opts = positions.filter(p => p.assetClass === "OPT");
+  const [showHint, setShowHint] = useState(false);
+  const [sortBy, setSortBy] = useState("size"); // "size" (biggest |Δ| first) | "name"
+  const [collapsed, setCollapsed] = useState(() => {
+    try { return localStorage.getItem("deltaSummaryCollapsed") === "1"; } catch { return false; }
+  });
+  const toggleCollapsed = () => setCollapsed(c => {
+    try { localStorage.setItem("deltaSummaryCollapsed", c ? "0" : "1"); } catch { /* storage blocked */ }
+    return !c;
+  });
+  const opts = positions.filter(p => p.assetClass === "OPT" && !p.is_closed && p.position);
   if (!opts.length) return null;
-  const netDelta = opts.reduce((sum, p) => {
-    const d = Number(p.delta ?? 0);
-    return sum + d * p.position * 100;
-  }, 0);
+  // `expiring`: a leg expires today or tomorrow — its delta is unreliable (it can only be
+  // worth its current price, or turn into shares on assignment).
   const byUnderlying = opts.reduce((acc, p) => {
-    const sym = p.underlyingSymbol ?? "?";
-    if (!acc[sym]) acc[sym] = 0;
-    acc[sym] += Number(p.delta ?? 0) * p.position * 100;
+    const sym = underlyingOf(p);
+    const row = acc[sym] ??= { sym, delta: 0, expiring: false };
+    row.delta += Number(p.delta ?? 0) * p.position * 100;
+    const dte = daysToExpiry(p.expiry);
+    if (dte != null && dte <= 1) row.expiring = true;
     return acc;
   }, {});
+  const chips = Object.values(byUnderlying).sort(sortBy === "name"
+    ? (a, b) => a.sym.localeCompare(b.sym)
+    : (a, b) => Math.abs(b.delta) - Math.abs(a.delta));
+  const sortBtn = (key, label) => (
+    <button type="button" onClick={() => setSortBy(key)} style={{
+      background: "none", border: "none", cursor: "pointer", font: "inherit", padding: "0 4px",
+      color: "inherit", opacity: sortBy === key ? 1 : 0.45,
+      textDecoration: sortBy === key ? "underline" : "none",
+    }}>{label}</button>
+  );
 
   return (
     <div className="delta-summary">
-      <div className="delta-summary-title">Portfolio Delta Exposure</div>
-      <div className="delta-chips">
-        {Object.entries(byUnderlying).map(([sym, d]) => (
-          <div key={sym} className={`delta-chip ${d >= 0 ? "chip-pos" : "chip-neg"}`}>
+      <div className="delta-summary-title" style={{ position: "relative", display: "flex", alignItems: "center", gap: 6, marginBottom: collapsed ? 0 : undefined }}>
+        <button
+          type="button"
+          onClick={toggleCollapsed}
+          aria-expanded={!collapsed}
+          aria-label={collapsed ? "Show section" : "Hide section"}
+          style={{ background: "none", border: "none", color: "inherit", cursor: "pointer", font: "inherit", padding: 0, display: "flex", alignItems: "center", gap: 6, textTransform: "inherit", letterSpacing: "inherit" }}
+        >
+          <span style={{ display: "inline-block", width: 10, transition: "transform .15s", transform: collapsed ? "rotate(-90deg)" : "none" }}>▾</span>
+          Options act like
+        </button>
+        {collapsed && <span style={{ opacity: 0.6, textTransform: "none", letterSpacing: 0 }}>· {chips.length} underlyings</span>}
+        <button
+          type="button"
+          onClick={() => setShowHint(v => !v)}
+          onBlur={() => setShowHint(false)}
+          aria-label="What does this show?"
+          style={{ background: "none", border: "none", color: "inherit", cursor: "pointer", opacity: 0.7, font: "inherit", padding: 0 }}
+        >ⓘ</button>
+        {showHint && (
+          <div style={{
+            position: "absolute", top: "100%", left: 0, marginTop: 6, zIndex: 10, maxWidth: 360,
+            padding: "8px 10px", background: "#1a2230", border: "1px solid #2e3b4e", borderRadius: 6,
+            color: "#c9d4e3", fontSize: 12, lineHeight: 1.5, textTransform: "none", letterSpacing: 0,
+            fontFamily: "'IBM Plex Sans', sans-serif", boxShadow: "0 4px 14px rgba(0,0,0,.4)",
+          }}>
+            <b>AXP +149 sh</b> = your AXP options move about like owning 149 AXP shares.
+            <div style={{ marginTop: 6 }}>
+              <span style={{ color: "var(--positive)" }}>Green</span>: you gain when the stock goes up.{" "}
+              <span style={{ color: "var(--negative)" }}>Red</span>: you gain when it goes down.
+            </div>
+            <div style={{ marginTop: 6 }}>
+              ⏳ = includes an option expiring today or tomorrow, so the number is rough.
+            </div>
+            <div style={{ marginTop: 6, opacity: 0.75 }}>
+              A rough guide for small moves only, as of the last Refresh.
+            </div>
+          </div>
+        )}
+        {!collapsed && (
+          <span style={{ marginLeft: "auto" }}>
+            Sort:{sortBtn("size", "Biggest")}{sortBtn("name", "A–Z")}
+          </span>
+        )}
+      </div>
+      {!collapsed && <div className="delta-chips">
+        {chips.map(({ sym, delta: d, expiring }) => (
+          <div key={sym} className={`delta-chip ${d >= 0 ? "chip-pos" : "chip-neg"}`}
+               title={expiring ? "Includes an option expiring today or tomorrow — number is rough" : undefined}>
             <span className="chip-sym">{sym}</span>
-            <span className="chip-val">{d >= 0 ? "+" : ""}{fmt(d, 1)} Δ</span>
+            <span className="chip-val">{d >= 0 ? "+" : "−"}{fmt(Math.abs(d), 0)} sh</span>
+            {expiring && <span>⏳</span>}
           </div>
         ))}
-        <div className={`delta-chip chip-total ${netDelta >= 0 ? "chip-pos" : "chip-neg"}`}>
-          <span className="chip-sym">NET</span>
-          <span className="chip-val">{netDelta >= 0 ? "+" : ""}{fmt(netDelta, 1)} Δ</span>
+      </div>}
+    </div>
+  );
+}
+
+// Today's price move in %. Prefer IB's change % (field 83, stored at Refresh); otherwise
+// derive it from the position's daily P&L: dailyPnl / (mktValue − dailyPnl) is the
+// price change for longs and shorts alike (both terms flip sign for a short).
+function dayPctOf(p) {
+  if (p.dayChangePct != null && p.dayChangePct !== "") return Number(p.dayChangePct);
+  const d = Number(p.dailyPnl), v = Number(p.mktValue);
+  if (p.dailyPnl == null || !isFinite(d) || !isFinite(v) || v === d) return null;
+  return d / (v - d) * 100;
+}
+
+// Position-level $ impact of today's move.
+// The price change wins over dailyPnl: it is what the live poll keeps current.
+function dayPnlOf(p) {
+  if (p.dayChange != null && isFinite(Number(p.dayChange))) {
+    const mult = Number(p.multiplier) || (p.assetClass === "OPT" ? 100 : 1);
+    return Number(p.dayChange) * p.position * mult;
+  }
+  if (p.dailyPnl != null && isFinite(Number(p.dailyPnl))) return Number(p.dailyPnl);
+  return null;
+}
+
+function moverLabel(p) {
+  if (p.assetClass !== "OPT") return p.contractDesc?.trim().split(/\s+/)[0] ?? "?";
+  const e = String(p.expiry ?? "").replace(/-/g, "");
+  const exp = e.length === 8
+    ? new Date(+e.slice(0, 4), +e.slice(4, 6) - 1, +e.slice(6, 8)).toLocaleDateString([], { month: "short", day: "numeric" })
+    : "";
+  return `${underlyingOf(p)} ${p.strike ?? ""}${p.putOrCall ?? ""} ${exp}`.trim();
+}
+
+// Top 5 gainers / losers by today's price move (or by $ impact on the position)
+// `live` is {conid: {dayChange, dayChangePct, last}} from the 30 s /daychanges poll;
+// it overrides the values stored at the last Refresh. `liveAt` is when it last succeeded.
+function TodayMovers({ positions, live, liveAt }) {
+  const [rankBy, setRankBy] = useState("pct");   // "pct" | "pnl"
+  const [scope, setScope] = useState("all");     // "all" | "stocks" | "options"
+  const rows = positions
+    .filter(p => !p.is_closed && p.position)
+    .map(p => {
+      const l = live?.[p.conid];
+      return l ? { ...p, dayChange: l.dayChange, dayChangePct: l.dayChangePct } : p;
+    })
+    .filter(p => scope === "all" || (scope === "options") === (p.assetClass === "OPT"))
+    .map(p => ({ p, pct: dayPctOf(p), pnl: dayPnlOf(p) }))
+    .filter(r => r[rankBy] != null && isFinite(r[rankBy]) && r[rankBy] !== 0);
+  const up = rows.filter(r => r[rankBy] > 0).sort((a, b) => b[rankBy] - a[rankBy]).slice(0, 5);
+  const down = rows.filter(r => r[rankBy] < 0).sort((a, b) => a[rankBy] - b[rankBy]).slice(0, 5);
+
+  const toggle = (value, set, key, label) => (
+    <button type="button" onClick={() => set(key)} style={{
+      background: "none", border: "none", cursor: "pointer", font: "inherit", padding: "0 4px",
+      color: "inherit", opacity: value === key ? 1 : 0.45,
+      textDecoration: value === key ? "underline" : "none",
+    }}>{label}</button>
+  );
+  const signed = (v, s) => `${v >= 0 ? "+" : ""}${s}`;
+  const list = (items, title, cls) => (
+    <div className="movers-col">
+      <div className={`movers-col-title ${cls}`}>{title}</div>
+      {items.length === 0 ? <div className="movers-empty">—</div> : items.map(({ p, pct, pnl }, i) => (
+        <div key={p.conid ?? i} className="mover-row">
+          <span className="mover-rank">{i + 1}</span>
+          <span className="mover-sym" title={p.contractDesc}>{moverLabel(p)}</span>
+          {p.position < 0 && <span className="badge-type">short</span>}
+          <span className={`mover-pct ${pct == null ? "neutral" : pct >= 0 ? "positive" : "negative"}`}>
+            {pct == null ? "—" : signed(pct, `${fmt(pct, 2)}%`)}
+          </span>
+          <span className={`mover-pnl ${pnl == null ? "neutral" : pnl >= 0 ? "positive" : "negative"}`}>
+            {pnl == null ? "—" : signed(pnl, fmtCurrency(pnl))}
+          </span>
         </div>
+      ))}
+    </div>
+  );
+
+  return (
+    <div className="delta-summary">
+      <div className="delta-summary-title" style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+        Today's Movers
+        <span style={{ textTransform: "none", letterSpacing: 0, fontFamily: "var(--font)", color: liveAt ? "var(--positive)" : "var(--text-muted)" }}>
+          {liveAt
+            ? `● live · ${liveAt.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}`
+            : "· as of last sync"}
+        </span>
+        <span style={{ marginLeft: "auto" }}>
+          {toggle(scope, setScope, "all", "All")}{toggle(scope, setScope, "stocks", "Stocks")}{toggle(scope, setScope, "options", "Options")}
+          <span style={{ margin: "0 8px", opacity: 0.4 }}>|</span>
+          Rank:{toggle(rankBy, setRankBy, "pct", "% Move")}{toggle(rankBy, setRankBy, "pnl", "$ P&L")}
+        </span>
       </div>
+      {rows.length === 0 ? (
+        <div className="movers-empty">No intraday change data yet — click Refresh while IB is logged in.</div>
+      ) : (
+        <div className="movers-grid">
+          {list(up, "▲ Top Gainers", "positive")}
+          {list(down, "▼ Top Losers", "negative")}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ── Filters ───────────────────────────────────────────────────────────────────
+// Industry is IB's `group` (e.g. "Software"), nested under `sector`; options carry the
+// underlying's. Market cap (billions) comes from snapshot field 7289, set at sync time.
+const CAP_BUCKETS = [
+  { key: "lt5",   label: "<5B",   hint: "under $5B", test: b => b < 5 },
+  { key: "lt25",  label: "<25B",  hint: "$5B – $25B", test: b => b >= 5 && b < 25 },
+  { key: "lt100", label: "<100B", hint: "$25B – $100B", test: b => b >= 25 && b < 100 },
+  { key: "lt250", label: "<250B", hint: "$100B – $250B", test: b => b >= 100 && b < 250 },
+  { key: "lt1t",  label: "<1T",   hint: "$250B – $1T", test: b => b >= 250 && b < 1000 },
+  { key: "gt1t",  label: ">1T",   hint: "over $1T", test: b => b >= 1000 },
+];
+
+const industryOf = p => p.group ? p.group.replace(/&amp;/g, "&") : null;
+const capOf = p => (p.marketCap == null || p.marketCap === "" ? null : Number(p.marketCap));
+
+function applyFilters(positions, { industry, caps }) {
+  return positions.filter(p => {
+    if (industry && industryOf(p) !== industry) return false;
+    if (caps.length) {
+      const b = capOf(p);
+      if (b == null || !CAP_BUCKETS.some(c => caps.includes(c.key) && c.test(b))) return false;
+    }
+    return true;
+  });
+}
+
+function FilterBar({ positions, filters, setFilters, shown }) {
+  const live = positions.filter(p => !p.is_closed);
+  // sector -> sorted industries, for <optgroup>s
+  const bySector = {};
+  live.forEach(p => {
+    const ind = industryOf(p);
+    if (ind) (bySector[p.sector || "Other"] ??= new Set()).add(ind);
+  });
+  const sectors = Object.keys(bySector).sort();
+  const noCapData = !live.some(p => capOf(p) != null);
+  const active = filters.industry || filters.caps.length;
+  const toggleCap = key => setFilters(f => ({
+    ...f, caps: f.caps.includes(key) ? f.caps.filter(k => k !== key) : [...f.caps, key],
+  }));
+
+  return (
+    <div className="filter-bar">
+      <span className="filter-label">Industry</span>
+      <select value={filters.industry} onChange={e => setFilters(f => ({ ...f, industry: e.target.value }))}>
+        <option value="">All industries</option>
+        {sectors.map(s => (
+          <optgroup key={s} label={s}>
+            {[...bySector[s]].sort().map(ind => <option key={ind} value={ind}>{ind}</option>)}
+          </optgroup>
+        ))}
+      </select>
+      <span className="filter-label" style={{ marginLeft: 12 }}>Market cap</span>
+      {CAP_BUCKETS.map(c => (
+        <button key={c.key} type="button"
+          className={`tab filter-chip ${filters.caps.includes(c.key) ? "active" : ""}`}
+          title={c.hint} onClick={() => toggleCap(c.key)}>{c.label}</button>
+      ))}
+      {noCapData && <span className="filter-note">no market-cap data yet — Refresh while logged in</span>}
+      {active ? (
+        <>
+          <span className="filter-note">showing {shown} of {live.length}</span>
+          <button type="button" className="tab filter-chip" onClick={() => setFilters({ industry: "", caps: [] })}>✕ Clear</button>
+        </>
+      ) : null}
     </div>
   );
 }
@@ -559,6 +872,7 @@ export default function App() {
   const [error, setError] = useState(null);
   const [loading, setLoading] = useState(true);
   const [activeTab, setActiveTab] = useState("all");
+  const [filters, setFilters] = useState({ industry: "", caps: [] });
   const [refreshing, setRefreshing] = useState(false);
 
   // Offline-first state
@@ -566,15 +880,24 @@ export default function App() {
   const [isFresh, setIsFresh] = useState(false);
   const [openCount, setOpenCount] = useState(0);
   const [closedCount, setClosedCount] = useState(0);
+  const [hasCache, setHasCache] = useState(false);   // SQLite data is on screen
 
   // Modal and toast state
   const [modalVisible, setModalVisible] = useState(false);
   const [modalContent, setModalContent] = useState(null);
   const [toast, setToast] = useState(null);
 
+  // Live day changes for Today's Movers (polled; never written to SQLite)
+  const [liveChanges, setLiveChanges] = useState(null);
+  const [liveAt, setLiveAt] = useState(null);
+
   const esRef = useRef(null);
   const tickleRef = useRef(null);
   const retryRef = useRef(null);
+  const initRef = useRef(null);
+  const selectedRef = useRef("");          // selectedAccount, readable from stable callbacks
+  const loadedAccountRef = useRef(null);   // account whose cached rows are on screen
+  useEffect(() => { selectedRef.current = selectedAccount; }, [selectedAccount]);
 
   // Helper functions
   function showModal(title, message, { buttons = [] } = {}) {
@@ -587,71 +910,95 @@ export default function App() {
     setTimeout(() => setToast(null), 4000);
   }
 
-  const init = useCallback(async () => {
-    setLoading(true);
+  // Load one account's positions from SQLite. Works with the IB Gateway down.
+  const loadCached = useCallback(async (accountId) => {
+    if (!accountId) return false;
     try {
-      const authRes = await fetch(`${API}/auth/status`);
-      const auth = await authRes.json();
-      setConnected(true);
+      const res = await fetch(`${API}/account/${accountId}/positions/cached`);
+      if (!res.ok) return false;
+      const data = await res.json();
+      setPositions((data.positions || []).map(toView));
+      setLastSynced(data.last_synced);
+      setIsFresh(data.is_fresh);
+      setOpenCount(data.open_count);
+      setClosedCount(data.closed_count);
+      setHasCache(true);
+      loadedAccountRef.current = accountId;
+      return true;
+    } catch (e) {
+      console.warn('Could not load cached positions:', e);
+      return false;
+    }
+  }, []);
 
-      if (!auth.authenticated) {
-        setAuthenticated(false);
-        setLoading(false);
-        // Auto-retry every 5s until authenticated
-        clearInterval(retryRef.current);
-        retryRef.current = setInterval(async () => {
-          try {
-            const r = await fetch(`${API}/auth/status`);
-            const a = await r.json();
-            if (a.authenticated) {
-              clearInterval(retryRef.current);
-              init();
-            }
-          } catch {}
-        }, 5000);
-        return;
-      }
-
-      // Authenticated — load accounts
-      clearInterval(retryRef.current);
-      setAuthenticated(true);
+  // Poll IB auth every 5 s; re-run init() once the user has logged in.
+  const startAuthPoll = useCallback(() => {
+    clearInterval(retryRef.current);
+    retryRef.current = setInterval(async () => {
       try {
-        const acctRes = await fetch(`${API}/accounts`);
-        const accts = await acctRes.json();
-        if (Array.isArray(accts) && accts.length) {
-          setAccounts(accts);
-          const accountId = accts[0].accountId ?? accts[0].id ?? "";
-          setSelectedAccount(accountId);
-
-          // Load from DB first (offline-first)
-          try {
-            const cached = await fetch(`${API}/account/${accountId}/positions/cached`);
-            if (cached.ok) {
-              const data = await cached.json();
-              setPositions(data.positions || []);
-              setLastSynced(data.last_synced);
-              setIsFresh(data.is_fresh);
-              setOpenCount(data.open_count);
-              setClosedCount(data.closed_count);
-            }
-          } catch (e) {
-            console.warn('Could not load cached positions:', e);
-          }
-
-          // Open SSE stream for live updates
-          openStream(accountId, () => setRefreshing(false));
+        const a = await (await fetch(`${API}/auth/status`)).json();
+        if (a.authenticated) {
+          clearInterval(retryRef.current);
+          initRef.current?.();
         }
-      } catch {
-        setError("Could not load accounts — retrying on next refresh.");
+      } catch {}
+    }, 5000);
+  }, []);
+
+  const init = useCallback(async () => {
+    // 1. Offline-first: render whatever SQLite has before asking IB anything.
+    try {
+      const localRes = await fetch(`${API}/accounts/local`);
+      setConnected(true);
+      setError(null);
+      const local = localRes.ok ? await localRes.json() : [];
+      if (!selectedRef.current && Array.isArray(local) && local.length) {
+        const accountId = local[0].account_id;
+        setSelectedAccount(accountId);
+        selectedRef.current = accountId;
+        await loadCached(accountId);
+        setLoading(false);
       }
     } catch {
       setConnected(false);
       setAuthenticated(false);
-      setError("Backend not reachable — is the backend running?");
+      setError("Backend not reachable — start it with .\run.bat");
+      setLoading(false);
+      return;
+    }
+
+    // 2. Is the IB session logged in? If not, keep showing the cached data and poll.
+    let auth = {};
+    try {
+      auth = await (await fetch(`${API}/auth/status`)).json();
+    } catch {}
+    if (!auth.authenticated) {
+      setAuthenticated(false);
+      setLoading(false);
+      startAuthPoll();
+      return;
+    }
+
+    // 3. Logged in: take IB's account list (keeping the current selection if it's there).
+    clearInterval(retryRef.current);
+    setAuthenticated(true);
+    try {
+      const accts = await (await fetch(`${API}/accounts`)).json();
+      if (Array.isArray(accts) && accts.length) {
+        setAccounts(accts);
+        const ids = accts.map(a => a.accountId ?? a.id);
+        const accountId = ids.includes(selectedRef.current) ? selectedRef.current : ids[0];
+        setSelectedAccount(accountId);
+        selectedRef.current = accountId;
+        if (loadedAccountRef.current !== accountId) await loadCached(accountId);
+      }
+    } catch {
+      setError("Could not load accounts from IB — showing cached data.");
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [loadCached, startAuthPoll]);
+  initRef.current = init;
 
   useEffect(() => {
     init();
@@ -665,10 +1012,11 @@ export default function App() {
     es.onmessage = (e) => {
       const data = JSON.parse(e.data);
       if (data.error) { setError(data.error); setRefreshing(false); return; }
-      setPositions(prev => {
-        const next = data.positions ?? [];
-        return next.length >= prev.length ? next : prev;
-      });
+      // The stream only carries live IB data (the backend no longer substitutes its
+      // stale cache). An empty list means IB had nothing to say — keep what's shown.
+      // IB also lists positions closed earlier today with position 0 — not holdings.
+      const next = (data.positions ?? []).filter(p => Number(p.position) !== 0);
+      if (next.length) setPositions(next.map(toView));
       setPnl(data.pnl ?? null);
       setLastUpdate(new Date());
       setError(null);
@@ -677,17 +1025,18 @@ export default function App() {
     es.onerror = () => { setError("Stream interrupted — retrying…"); setRefreshing(false); };
   }, []);
 
+  // Cached rows for the selected account (also covers switching accounts in the header).
   useEffect(() => {
-    if (!selectedAccount || usingMock) return;
+    if (!selectedAccount || usingMock || loadedAccountRef.current === selectedAccount) return;
+    loadCached(selectedAccount);
+  }, [selectedAccount, usingMock, loadCached]);
+
+  // Live stream — only once IB is logged in.
+  useEffect(() => {
+    if (!selectedAccount || usingMock || !authenticated) return;
     openStream(selectedAccount);
     return () => { if (esRef.current) esRef.current.close(); };
-  }, [selectedAccount, usingMock, openStream]);
-
-  const refreshStream = useCallback(() => {
-    if (!selectedAccount || usingMock) return;
-    setRefreshing(true);
-    openStream(selectedAccount, () => setRefreshing(false));
-  }, [selectedAccount, usingMock, openStream]);
+  }, [selectedAccount, usingMock, authenticated, openStream]);
 
   const retryCountRef = useRef(0);
   const MAX_RETRIES = 5;
@@ -701,17 +1050,20 @@ export default function App() {
         credentials: 'include'
       });
 
-      // IB session expired — show login modal
+      // IB session not logged in — keep cached data on screen, offer the login,
+      // and poll; when the session comes back the login-pending effect re-syncs.
       if (syncResp.status === 401) {
+        setAuthenticated(false);
+        startAuthPoll();
         showModal(
           'IB Session Expired',
-          'Please log in to Interactive Brokers to continue.',
+          'Log in to Interactive Brokers; the sync runs again automatically once you are back.',
           {
             buttons: [
               {
                 label: 'Open Gateway Login',
                 onClick: () => {
-                  window.open('https://localhost:5000/v1/api/auth/login', 'ib_login', 'width=600,height=700');
+                  window.open('https://localhost:5000', 'ib_login', 'width=600,height=700');
                   sessionStorage.setItem('ib_login_pending', 'true');
                 }
               },
@@ -735,50 +1087,37 @@ export default function App() {
         return;
       }
 
-      // Reset retry count on successful response
+      // Reset retry count on any other response
       retryCountRef.current = 0;
 
-      // Account not found
-      if (syncResp.status === 404) {
-        showToast('Account not found. Please refresh the page.', 'error');
-        return;
-      }
-
-      // Permission denied
-      if (syncResp.status === 403) {
-        showToast('You do not have access to this account.', 'error');
-        return;
-      }
-
-      // Sync failed
+      // Sync failed — transaction rolled back
       if (syncResp.status === 500) {
         const err = await syncResp.json();
         showToast(`Sync failed: ${err.detail}. No changes applied. Please try again.`, 'error');
         return;
       }
 
-      // IB Gateway unavailable
+      // IB Gateway down or erroring
       if (syncResp.status === 503) {
-        showToast('IB Gateway unavailable. Using cached data.', 'warning');
+        showToast('IB Gateway unavailable. Showing cached data.', 'warning');
         return;
       }
 
-      // Other errors
       if (!syncResp.ok) {
-        throw new Error(`Sync failed: ${syncResp.statusText}`);
+        throw new Error(syncResp.statusText || `HTTP ${syncResp.status}`);
       }
 
-      // Success: update UI
-      const { positions: newPositions, added, updated, removed, last_synced } = await syncResp.json();
-
-      setPositions(newPositions || []);
-      setLastSynced(last_synced);
-      setIsFresh(true);
-
-      // Clear login pending flag
+      const { added, updated, removed, skipped } = await syncResp.json();
       sessionStorage.removeItem('ib_login_pending');
 
-      // Toast notification
+      if (skipped) {
+        // Zero-position guard: IB returned nothing, so nothing was changed.
+        showToast('IB returned no positions — nothing changed. Check the IB session.', 'warning');
+        return;
+      }
+
+      // Re-read from SQLite so positions, counts and last-synced all come from one place.
+      await loadCached(selectedAccount);
       showToast(`Synced: +${added} added, ${updated} updated, ${removed} removed`, 'success');
 
     } catch (error) {
@@ -786,27 +1125,55 @@ export default function App() {
     } finally {
       setRefreshing(false);
     }
-  }, [selectedAccount]);
+  }, [selectedAccount, loadCached, startAuthPoll]);
 
   useEffect(() => {
-    if (usingMock) return;
+    if (usingMock || !authenticated) return;
     tickleRef.current = setInterval(() => fetch(`${API}/auth/tickle`, { method: "POST" }), 55000);
     return () => clearInterval(tickleRef.current);
-  }, [usingMock]);
+  }, [usingMock, authenticated]);
 
-  // Auto-retry refresh if user just returned from IB login
+  // Keep Today's Movers current: poll IB's day change every 30 s while logged in.
+  // Read-only — the stored positions only change on Refresh.
   useEffect(() => {
-    if (sessionStorage.getItem('ib_login_pending') === 'true') {
-      sessionStorage.removeItem('ib_login_pending');
-      handleRefresh();
-    }
-  }, [selectedAccount, handleRefresh]);
+    setLiveChanges(null);
+    setLiveAt(null);
+    if (usingMock || !authenticated || !selectedAccount) return;
+    let cancelled = false;
+    let pausedUntil = 0;   // IB answered 429: its rate-limit block lasts minutes, so stay off it
+    const poll = async () => {
+      if (Date.now() < pausedUntil) return;
+      try {
+        const r = await fetch(`${API}/account/${selectedAccount}/daychanges`);
+        if (r.status === 429) pausedUntil = Date.now() + 5 * 60 * 1000;
+        if (!r.ok) { if (!cancelled) setLiveAt(null); return; }
+        const { changes } = await r.json();
+        if (cancelled) return;
+        setLiveChanges(changes);
+        setLiveAt(new Date());
+      } catch { if (!cancelled) setLiveAt(null); }
+    };
+    poll();
+    const id = setInterval(poll, 30000);
+    return () => { cancelled = true; clearInterval(id); };
+  }, [usingMock, authenticated, selectedAccount, lastSynced]);
+
+  // Re-sync once the user is back from the IB login (flag set by the 401 modal).
+  // Waits until both the account and the session are known, so the flag isn't
+  // consumed by a refresh that can't run yet.
+  useEffect(() => {
+    if (!selectedAccount || !authenticated) return;
+    if (sessionStorage.getItem('ib_login_pending') !== 'true') return;
+    sessionStorage.removeItem('ib_login_pending');
+    handleRefresh();
+  }, [selectedAccount, authenticated, handleRefresh]);
 
   const base = pnl?.BASE ?? {};
-  const stocks = positions.filter(p => p.assetClass !== "OPT");
-  const opts = positions.filter(p => p.assetClass === "OPT");
-  const totalUnrealized = positions.reduce((s, p) => s + (p.unrealizedPnl ?? 0), 0);
-  const totalMktValue = positions.reduce((s, p) => s + (p.mktValue ?? 0), 0);
+  const shown = applyFilters(positions, filters);   // everything below reflects the filter bar
+  const stocks = shown.filter(p => p.assetClass !== "OPT");
+  const opts = shown.filter(p => p.assetClass === "OPT");
+  const totalUnrealized = shown.reduce((s, p) => s + (p.unrealizedPnl ?? 0), 0);
+  const totalMktValue = shown.reduce((s, p) => s + (p.mktValue ?? 0), 0);
   const optsMktValue = opts.reduce((s, p) => s + (p.mktValue ?? 0), 0);
 
   const stocksUnrealized = stocks.reduce((s, p) => s + (p.unrealizedPnl ?? 0), 0);
@@ -862,12 +1229,17 @@ export default function App() {
         /* Account select */
         select { background:var(--surface2); color:var(--text); border:1px solid var(--border); border-radius:6px; padding:5px 10px; font-family:var(--font); font-size:12px; cursor:pointer; }
         select:focus { outline:1px solid var(--accent); }
+        .filter-bar { display:flex; align-items:center; flex-wrap:wrap; gap:6px; margin-bottom:16px; font-size:12px; }
+        .filter-label { color:var(--text-muted); text-transform:uppercase; letter-spacing:.06em; font-size:10px; margin-right:2px; }
+        .tab.filter-chip { padding:4px 10px; border:1px solid var(--border); }
+        .filter-note { color:var(--text-muted); font-size:11px; margin-left:6px; }
 
         /* Main */
         main { padding:24px 28px; max-width:1600px; margin:0 auto; }
 
         /* Error */
         .error-banner { background:rgba(248,113,113,.07); border:1px solid rgba(248,113,113,.2); color:#fca5a5; border-radius:8px; padding:10px 16px; margin-bottom:20px; font-family:var(--font); font-size:12px; }
+        .offline-banner { display:flex; align-items:center; justify-content:space-between; gap:12px; background:rgba(251,191,36,.07); border-color:rgba(251,191,36,.25); color:#fcd34d; }
 
         /* Summary cards */
         .summary-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(180px,1fr)); gap:14px; margin-bottom:24px; }
@@ -895,6 +1267,17 @@ export default function App() {
         .chip-pos .chip-val { color:var(--positive); }
         .chip-neg .chip-val { color:var(--negative); }
 
+        /* Today's movers */
+        .movers-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(320px,1fr)); gap:20px; }
+        .movers-col-title { font-family:var(--font); font-size:11px; font-weight:600; letter-spacing:.5px; margin-bottom:6px; }
+        .mover-row { display:flex; align-items:center; gap:10px; padding:6px 0; border-bottom:1px solid var(--border); font-family:var(--font); font-size:12px; }
+        .mover-row:last-child { border-bottom:none; }
+        .mover-rank { width:14px; color:var(--text-muted); font-size:10px; }
+        .mover-sym { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--accent); font-weight:600; }
+        .mover-pct { width:72px; text-align:right; font-weight:500; }
+        .mover-pnl { width:96px; text-align:right; }
+        .movers-empty { font-family:var(--font); font-size:12px; color:var(--text-muted); padding:6px 0; }
+
         /* Tabs */
         .tabs { display:flex; gap:2px; margin-bottom:14px; background:var(--surface); border:1px solid var(--border); border-radius:8px; padding:4px; width:fit-content; }
         .tab { font-family:var(--font); font-size:11px; font-weight:500; padding:6px 16px; border-radius:6px; cursor:pointer; color:var(--text-muted); border:none; background:transparent; transition:all .15s; letter-spacing:.3px; }
@@ -908,10 +1291,12 @@ export default function App() {
         .section-gap { margin-top:28px; }
 
         /* Table */
-        .table-wrap { overflow-x:auto; border-radius:10px; border:1px solid var(--border); }
+        /* The wrap is the scroll container (both axes) so the sticky <th> row stays visible;
+           max-height leaves room for the sticky page header. */
+        .table-wrap { overflow:auto; max-height:calc(100vh - 90px); border-radius:10px; border:1px solid var(--border); }
         table { width:100%; border-collapse:collapse; }
         thead { background:var(--surface2); }
-        th { font-family:var(--font); font-size:10px; font-weight:500; text-transform:uppercase; letter-spacing:.7px; color:var(--text-muted); padding:11px 14px; text-align:left; border-bottom:1px solid var(--border); white-space:nowrap; }
+        th { font-family:var(--font); font-size:10px; font-weight:500; text-transform:uppercase; letter-spacing:.7px; color:var(--text-muted); padding:11px 14px; text-align:left; border-bottom:1px solid var(--border); white-space:nowrap; position:sticky; top:0; z-index:2; background:var(--surface2); box-shadow:inset 0 -1px 0 var(--border); }
         td { padding:12px 14px; border-bottom:1px solid var(--border); color:var(--text); vertical-align:middle; }
         tbody tr:last-child td { border-bottom:none; }
         tbody tr { background:var(--surface); transition:background .12s; }
@@ -1002,7 +1387,7 @@ export default function App() {
       </div>
 
       {/* Login overlay — shown when not authenticated */}
-      {!loading && !authenticated && (
+      {!loading && !authenticated && !hasCache && (
         <div className="login-overlay">
           <div className="login-card">
             <div className="login-logo">IB / Dashboard</div>
@@ -1011,7 +1396,7 @@ export default function App() {
             <div className="login-step">
               <div className="login-step-title">How to connect</div>
               <ol>
-                <li>Run <strong>.\start.bat</strong> (IB Gateway)</li>
+                <li>Run <strong>.\run.bat</strong> (starts the IB Gateway)</li>
                 <li>Click the button below to log in</li>
                 <li>Enter your IB credentials</li>
                 <li>Return here — dashboard loads automatically</li>
@@ -1020,7 +1405,7 @@ export default function App() {
 
             <div className="login-status">
               <div className="spinner" style={{ width: 12, height: 12, borderWidth: 1.5 }} />
-              {connected ? "Gateway running — waiting for login…" : "Checking connection…"}
+              {connected ? "Waiting for IB login…" : (error ?? "Checking connection…")}
             </div>
 
             <button className="login-btn login-btn-primary" onClick={() => window.open("https://localhost:5000", "_blank")}>
@@ -1040,9 +1425,21 @@ export default function App() {
             <div className="spinner" />
             <span style={{ color: "var(--text-muted)", fontFamily: "var(--font)", fontSize: 12 }}>Connecting to IB Gateway…</span>
           </div>
-        ) : authenticated ? (
+        ) : (authenticated || hasCache) ? (
           <>
+            {!authenticated && (
+              <div className="error-banner offline-banner">
+                <span>⚠ IB is not logged in — showing positions from the last sync. Refresh needs a live session.</span>
+                <button className="tab" onClick={() => window.open("https://localhost:5000", "_blank")}>Log in to IB ↗</button>
+              </div>
+            )}
             {error && <div className="error-banner">⚠ {error}</div>}
+
+            {/* Industry / market-cap filters */}
+            {positions.length > 0 && (
+              <FilterBar positions={positions} filters={filters} setFilters={setFilters}
+                shown={shown.filter(p => !p.is_closed).length} />
+            )}
 
             {/* Summary cards */}
             <div className="summary-grid">
@@ -1057,7 +1454,10 @@ export default function App() {
             </div>
 
             {/* Delta exposure */}
-            {opts.length > 0 && <DeltaSummary positions={positions} />}
+            {opts.length > 0 && <DeltaSummary positions={shown} />}
+
+            {/* Today's movers */}
+            {shown.length > 0 && <TodayMovers positions={shown} live={liveChanges} liveAt={liveAt} />}
 
             {/* Tab controls */}
             <div className="section-head">
@@ -1072,7 +1472,8 @@ export default function App() {
                   <div style={{ display: "flex", alignItems: "center", gap: 20, fontSize: 12 }}>
                     <span style={{ color: isFresh ? "var(--positive)" : "var(--put)" }}>
                       {isFresh ? "✓ Fresh" : "⚠ Cached"}
-                      {lastSynced && ` · ${new Date(lastSynced).toLocaleTimeString()}`}
+                      {parseUtc(lastSynced) && ` · ${parseUtc(lastSynced).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}`}
+                      {!lastSynced && " · never synced"}
                     </span>
                     <span style={{ color: "var(--text-muted)", fontFamily: "var(--font)" }}>
                       {openCount} open {openCount === 1 ? "position" : "positions"}
@@ -1104,7 +1505,7 @@ export default function App() {
                     <div className="section-title">Equities & ETFs</div>
                   </div>
                 )}
-                <StocksTable positions={positions.filter(p => !p.is_closed)} />
+                <StocksTable positions={shown.filter(p => !p.is_closed)} />
               </div>
             )}
 
@@ -1116,7 +1517,7 @@ export default function App() {
                     <div className="section-title">Options — Greeks</div>
                   </div>
                 )}
-                <OptionsTable positions={positions.filter(p => !p.is_closed)} accountId={selectedAccount} />
+                <OptionsTable positions={shown.filter(p => !p.is_closed)} accountId={selectedAccount} />
               </div>
             )}
 

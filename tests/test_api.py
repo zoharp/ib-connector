@@ -159,7 +159,15 @@ def test_4_post_refresh_no_ib():
         response = requests.post(f"{API_URL}/account/{ACCOUNT_ID}/refresh")
         data = response.json()
 
-        assert response.status_code == 200, f"Expected 200, got {response.status_code}"
+        # Gateway down -> 503, and the DB must be left alone. Gateway up but no
+        # positions for this fake account -> 200 with the zero-position guard's
+        # all-zero counts. Both are correct offline-first behaviour.
+        if response.status_code == 503:
+            assert "detail" in data, "503 should carry a 'detail' message"
+            print(colored(f"[OK] Status: 503 (IB Gateway unreachable)", GREEN))
+            return test_pass("Refresh failed cleanly without IB")
+
+        assert response.status_code == 200, f"Expected 200 or 503, got {response.status_code}"
         assert "added" in data, "Missing 'added' in response"
         assert "updated" in data, "Missing 'updated' in response"
         assert "removed" in data, "Missing 'removed' in response"
@@ -183,7 +191,17 @@ def test_5_is_fresh_after_sync():
         data = response.json()
 
         assert response.status_code == 200, f"Expected 200, got {response.status_code}"
-        assert data["is_fresh"] == True, f"Expected is_fresh=True, got {data['is_fresh']}"
+
+        # is_fresh must agree with last_synced (UTC, < 1 hour old). Test 4 cannot
+        # bump last_sync for this fake account — a refresh with no IB data is
+        # skipped by the zero-position guard — so don't assume a sync happened.
+        last = data["last_synced"]
+        expected = bool(last) and (
+            datetime.utcnow() - datetime.fromisoformat(last)
+        ).total_seconds() < 3600
+        assert data["is_fresh"] == expected, (
+            f"is_fresh={data['is_fresh']} but last_synced={last!r} implies {expected}"
+        )
 
         print(colored(f"[OK] is_fresh = {data['is_fresh']}", GREEN))
         print(f"  Last Synced: {data['last_synced']}")

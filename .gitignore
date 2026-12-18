@@ -1,0 +1,44 @@
+# ── Python ────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+
+# ── Node / Vite ───────────────────────────────────────
+node_modules/
+web/
+.vite/
+
+# ── Local data (never commit account data) ────────────
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+# schema-migration backups, e.g. ib_positions.db.pre-v2.bak
+*.db.*
+*.bak
+
+# ── Logs & runtime scratch ────────────────────────────
+*.log
+logs/
+.vertx/
+
+# ── Build artifacts ───────────────────────────────────
+ib-dashboard-deploy.zip
+*.zip
+
+# ── IB Gateway runtime (vendored binaries stay tracked) ──
+# dist/, build/lib/runtime/, root/, bin/, doc/ are the vendored
+# IB Client Portal Gateway distribution -- intentionally tracked.
+
+# ── Editor / OS ───────────────────────────────────────
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# ── Claude Code local state ───────────────────────────
+.claude/scheduled_tasks.lock
+.claude/settings.local.json

@@ -1,259 +1,338 @@
 # IB Dashboard — CLAUDE.md
 
-## Project Summary
+Real-time Interactive Brokers positions and P&L dashboard, offline-first.
 
-Real-time Interactive Brokers positions and P&L dashboard.
-- **IB Client Portal Gateway** (Java) — proxies all IB API calls, runs on `https://localhost:5000`
-- **FastAPI backend** (`main.py`) — bridges the gateway to the frontend via REST + SSE
-- **React frontend** (`App.jsx` + Vite) — live dashboard in the browser
+| Layer | What | Where |
+|---|---|---|
+| **IB Client Portal Gateway** | Vendored Java app; proxies every IB API call | `https://localhost:5000` |
+| **FastAPI backend** | `main.py` — bridges gateway → frontend, owns SQLite | `http://localhost:8000` |
+| **React frontend** | `App.jsx` + Vite | `http://localhost:5173` (dev) |
+
+In production the Vite bundle is built into `web/` and **FastAPI serves it too**, so the whole
+app runs from one process on `:8000`. The Gateway always stays separate — it needs a browser
+login on the same machine.
 
 ---
 
-## File Structure (actual, flat layout)
+## Quick Start
+
+```powershell
+.\run.bat            # everything: gateway + backend + frontend + browser
+.\run.bat -Prod      # build the UI, serve API+UI together on :8000
+.\deploy.bat         # test -> build -> smoke test -> zip -> commit -> push
+```
+
+`run.bat` / `deploy.bat` are thin shims over `run.ps1` / `deploy.ps1` — all the logic is in the
+`.ps1` files, and every flag below passes straight through either entry point.
+
+---
+
+## File Structure
 
 ```
 IB_Connector/
-├── main.py                      # FastAPI backend — ALL backend logic lives here
-├── App.jsx                      # React app — ALL frontend UI lives here
-├── init_db.py                   # SQLite schema initialization (run once)
-├── src/main.jsx                 # Vite entry point (imports ../App.jsx)
-├── index.html                   # Vite HTML shell
-├── vite.config.js               # Vite config (React plugin only)
-├── package.json                 # Frontend deps: react 18, vite 5, playwright (devDep)
-├── requirements.txt             # Backend deps: fastapi, uvicorn[standard], httpx
-├── start.bat                    # Launches IB Gateway (hardcoded Eclipse Adoptium JDK 25 path)
-├── bin/run.bat                  # Generic IB Gateway launcher (requires conf.yaml arg)
-├── ib_positions.db              # SQLite database (offline-first storage)
-├── tests/                       # Test directory (see tests/README.md)
-│   ├── test_api.py              # 10 automated API tests
-│   ├── test-runner.ps1          # PowerShell test harness
-│   ├── test-scenarios.md        # 12 manual frontend test scenarios
-│   ├── TESTING_CHECKLIST.md     # Detailed test checklist
-│   ├── TEST_EXECUTION_GUIDE.md  # Complete test execution guide
-│   ├── RUN_TESTS.md             # Test commands and reference
-│   └── README.md                # Test directory overview
-├── dist/                        # IB Gateway JAR
-├── build/lib/runtime/           # IB Gateway runtime JARs (Netty, Vert.x, etc.)
-├── root/
-│   ├── conf.yaml                # Gateway config: port 5000, SSL, CORS *
-│   ├── vertx.jks                # TLS keystore (password: mywebapi)
-│   └── webapps/demo/            # IB demo web app
-└── doc/
-    ├── GettingStarted.md
-    └── RealtimeSubscription.md
+├── main.py                   # FastAPI backend — ALL backend logic
+├── App.jsx                   # React app — ALL frontend UI
+├── init_db.py                # SQLite schema (idempotent, called on import by main.py)
+├── src/main.jsx              # Vite entry point (imports ../App.jsx)
+├── index.html                # Vite HTML shell
+├── vite.config.js            # React plugin; build.outDir = web/
+├── package.json              # react 18, vite 5, playwright (dev)
+├── requirements.txt          # fastapi, uvicorn[standard], httpx
+├── requirements-dev.txt      # + requests (needed by tests/test_api.py)
+│
+├── run.ps1 / run.bat         # dev + prod runner  ← start here
+├── deploy.ps1 / deploy.bat   # build, verify, package, push
+├── _launch_gateway.bat       # raw IB Gateway launcher (java from PATH, or %IB_JAVA%)
+├── CHANGELOG.md              # what changed and why, newest first
+├── restart-gateway.bat/.ps1  # kill whatever holds :5000, relaunch the gateway
+├── start.bat                 # legacy all-in-one launcher (superseded by run.bat)
+├── restart_backend.bat       # legacy backend-only restart
+│
+├── ib_positions.db           # offline-first store (gitignored — live account data)
+├── ib_cache.db               # legacy SSE fallback cache (gitignored)
+├── web/                      # vite build output (gitignored, created by build)
+│
+├── tests/                    # see tests/README.md
+├── design/                   # offline-first design + implementation plan
+├── doc/                      # IB's own gateway docs
+│
+└── — vendored IB Gateway, tracked on purpose —
+    ├── dist/                 # gateway JAR
+    ├── build/lib/runtime/    # Netty, Vert.x, etc. (~11 MB)
+    ├── root/conf.yaml        # port 5000, SSL, CORS *
+    ├── root/vertx.jks        # TLS keystore (password: mywebapi)
+    └── bin/run.bat           # generic gateway launcher (needs a conf.yaml arg)
 ```
 
-> **Note**: The README references `backend/` and `frontend/` subdirectories — those don't exist. Everything is at the repo root.
+Everything is **flat at the repo root** — there is no `backend/` or `frontend/` directory.
 
 ---
 
-## How to Run (Windows)
+## Running
 
-### Step 0 — Initialize Database (One-Time)
-
-```powershell
-python init_db.py
-```
-
-Creates `ib_positions.db` with accounts and positions tables. Safe to run multiple times (idempotent).
-
-### Step 1 — IB Client Portal Gateway
-
-```bat
-.\start.bat
-```
-
-This launches the gateway JAR with the Eclipse Adoptium JDK 25 at:
-`C:\Program Files\Eclipse Adoptium\jdk-25.0.2.10-hotspot\bin\java.exe`
-
-If that JDK path changes, edit `start.bat`. Alternative using generic runner:
-```bat
-bin\run.bat root\conf.yaml
-```
-
-Then open **https://localhost:5000** in a browser and log in with IB credentials.
-The gateway runs on port 5000 with a self-signed cert — accept the SSL warning.
-
-(IB Gateway is optional; app works offline from DB)
-
-### Step 2 — Backend
+### `run.ps1` — development
 
 ```powershell
-pip install -r requirements.txt
-uvicorn main:app --reload --port 8000
+.\run.ps1                # gateway + backend (--reload) + vite + browser
+.\run.ps1 -NoGateway     # backend + frontend only; start the gateway yourself
+.\run.ps1 -Prod          # npm run build, then API+UI on :8000 (no vite, no --reload)
+.\run.ps1 -NoBrowser     # don't open a tab
+.\run.ps1 -SkipInstall   # skip the dependency check (faster restarts)
 ```
 
-Verify: `curl http://localhost:8000/health` → `{"status": "ok"}`
+What it does, in order: preflight (python/node/npm on PATH) → install missing deps →
+`python init_db.py` → free ports 8000/5173 → start services in their own windows →
+poll `/health` until the backend answers → open the browser.
 
-### Step 3 — Frontend
+Three deliberate behaviours:
+- **It never kills the Gateway.** Port 5000 holds a live IB session that costs a manual browser
+  login to re-establish. If something is already listening there, it is reused. Use
+  `restart-gateway.bat` to cycle it on purpose.
+- **A missing Gateway is a warning, not an error.** The dashboard is offline-first: it loads
+  from SQLite regardless, with a "not logged in" banner. Only `Refresh` needs IB.
+- **Packaged mode.** When `App.jsx` is absent but `web/index.html` exists — i.e. running from the
+  deploy zip — it switches to `-Prod`, needs only Python, and serves the shipped `web/` without
+  building.
+
+### `deploy.ps1` — build and ship
 
 ```powershell
-npm install   # only needed once; node_modules already present
-npm run dev
+.\deploy.ps1                       # full pipeline, prompts before pushing
+.\deploy.ps1 -m "Fix delta calc"   # supply the commit message up front
+.\deploy.ps1 -SkipTests            # build + package only
+.\deploy.ps1 -NoPush               # everything except the remote
+.\deploy.ps1 -NoZip                # skip packaging
+.\deploy.ps1 -Force                # no prompts (unattended)
 ```
 
-Open **http://localhost:5173**
+Seven phases, each a hard gate — any failure exits non-zero and **nothing is pushed**:
 
-The app loads positions from DB immediately (offline-first). Click "Refresh" to sync with IB (optional).
+| # | Phase | Gate |
+|---|---|---|
+| 1 | Preflight | tools on PATH, files present, `.gitignore` exists, **no `*.db` tracked by git**, `import main` clean |
+| 2 | Tests | `test_integration.py` (no server needed), then `test_api.py` against a temporary backend |
+| 3 | Build | `npm run build` → `web/`; fails if the bundle hardcodes `http://localhost:8000` |
+| 4 | Smoke test | starts uvicorn on `:8010`, asserts `/health` → 200 and `/` → the React shell |
+| 5 | Package | `ib-dashboard-deploy.zip` — backend + built UI + vendored gateway, no node_modules, no DB |
+| 6 | Commit | `git add -A`, prompts for a message |
+| 7 | Push | shows branch/remote/commits-ahead, **prompts y/N** before pushing |
+
+Phase 2 copies `ib_positions.db` to `%TEMP%` before the API tests and restores it in a `finally`
+block — the tests write a throwaway `DU123456` account, and a deploy must never mutate live data.
+
+There is **no cloud target**. The Gateway must run beside the user's browser, so "deploy" means a
+self-contained zip plus a pushed commit. On the target machine: unzip, `run.bat -Prod`.
 
 ---
 
-## Architecture Detail (Offline-First Update)
-
-The dashboard now uses **offline-first architecture**: app loads from SQLite immediately, with optional manual refresh from IB Gateway.
+## Architecture
 
 ```
-React Frontend (http://5173)
-    ↓ (load from DB immediately)
-SQLite Database (ib_positions.db)
-    ↕ (reconcile on manual refresh)
-FastAPI Backend (http://8000)
-    ↕ (on-demand, not stream-first)
-IB Gateway (https://5000)
+React frontend (:5173 dev, or served from :8000 in prod)
+    │  0. which accounts are cached ── GET /api/accounts/local
+    │  1. load from DB immediately  ── GET /api/account/{id}/positions/cached
+    │  2. manual refresh            ── POST /api/account/{id}/refresh
+    ▼
+FastAPI backend (:8000)  ◄──►  SQLite (ib_positions.db)
+    ▼
+IB Gateway (:5000)  ──►  api.ibkr.com
 ```
 
-**Key Change:** Load positions from DB first (`GET /cached`), then allow manual refresh (`POST /refresh`) to sync with IB. SSE stream remains active as secondary data source.
+The app is **DB-first**: it renders from SQLite on mount — before, and without, an IB login —
+and only touches IB when the user clicks Refresh. The SSE stream is a secondary, live-only source.
 
-### Backend (`main.py`)
+### API base resolution (`App.jsx:6`)
 
-#### Offline-First Endpoints (NEW)
+```js
+const API = import.meta.env.VITE_API_BASE
+  || (import.meta.env.DEV ? "http://localhost:8000/api" : "/api");
+```
+
+Dev hits the backend cross-origin; the production bundle is same-origin, so it uses a relative
+path. `deploy.ps1` phase 3 greps the built bundle to prove the fallback took effect — a hardcoded
+absolute URL would break the zip the moment it ran on another host.
+
+### Static mount (`main.py`, bottom of file)
+
+`web/` is mounted at `/` with `StaticFiles(html=True)` **only if the directory exists**, and it is
+mounted **last** so every `/api/*` and `/health` route wins the match. In dev the directory is
+absent and the mount is skipped, leaving Vite to serve the UI.
+
+---
+
+## Backend (`main.py`)
+
+### Offline-first endpoints
 
 | Endpoint | Description | Response |
 |---|---|---|
-| `GET /api/account/{id}/positions/cached` | Load positions from DB, calculates `is_fresh` flag | `{positions, last_synced, is_fresh, open_count, closed_count}` |
-| `POST /api/account/{id}/refresh` | Sync with IB, reconcile DB (add/update/soft-delete), acquire per-account lock (409 if locked) | `{added, updated, removed, positions, last_synced, ib_connected}` |
-| `POST /api/account/{id}/initialize` | Create account record (idempotent: INSERT OR IGNORE) | `{account_id, initialized}` |
-| `GET /api/ib/status` | Proxy to IB Gateway `/iserver/auth/status` | `{authenticated, account, needs_login}` |
+| `GET /api/accounts/local` | Accounts in SQLite, most open positions first — lets the UI render before IB login | `[{account_id, last_sync, open_count}]` |
+| `GET /api/account/{id}/positions/cached` | Load from DB; auto-creates the account row; computes `is_fresh`. Each position carries `raw` (the IB payload at last sync, or `null` for rows synced before schema v2) and `market_cap` (billions, computed on read — see below; `null` for ETFs) | `{positions, last_synced, is_fresh, open_count, closed_count}` |
+| `POST /api/account/{id}/refresh` | Sync with IB, reconcile DB; per-account lock. **401** IB session not logged in · **409** sync already running · **503** gateway down/erroring · **500** reconcile failed (rolled back). `?full_history=true` includes closed rows | `{added, updated, removed, skipped, positions, last_synced, ib_connected}` |
+| `POST /api/account/{id}/initialize` | Create account record (`INSERT OR IGNORE`) | `{account_id, initialized}` |
+| `GET /api/ib/status` | Proxy to gateway `/iserver/auth/status` | `{authenticated, account, needs_login}` |
+| `GET /api/account/{id}/daychanges` | Live day change (IB fields 31/82/83) for every open position in SQLite; read-only, polled by Today's Movers. **401** not logged in · **429** IB rate limit · **503** gateway down | `{changes: {conid: {dayChange, dayChangePct, last}}, as_of}` |
 
-#### Existing Endpoints (Maintained)
+### Live / passthrough endpoints
 
 | Endpoint | Description |
 |---|---|
-| `GET /api/auth/status` | Check IB session auth |
+| `GET /api/auth/status` | IB session auth |
 | `POST /api/auth/tickle` | Keep session alive |
 | `GET /api/accounts` | List IB accounts |
-| `GET /api/account/{id}/positions` | Positions with Greeks (options get delta/gamma/theta/vega/IV) |
-| `GET /api/account/{id}/pnl` | P&L ledger |
-| `GET /api/account/{id}/trades` | Recent trades (used for open-date display) |
-| `GET /api/greeks/{conid}` | Greeks for a single contract |
-| `GET /api/stream/{id}` | SSE stream — emits `{positions, pnl}` every 5s |
+| `GET /api/account/{id}/positions` | Live positions; options get Greeks + underlying price |
+| `GET /api/account/{id}/pnl` | P&L ledger (falls back to `ib_cache.db`) |
+| `GET /api/account/{id}/trades` | Executions from the last 7 days (`days=7`, IB's max) — feeds the Opened column |
+| `GET /api/greeks/{conid}` | Greeks for one contract |
+| `GET /api/stream/{id}` | SSE — emits `{positions, pnl}`, **600 s interval** |
 | `GET /health` | Health check |
 
-#### Backend Implementation Details
+### Implementation notes
 
-- Uses a single shared `httpx.AsyncClient` (lazy-init, `verify=False` for localhost:5000)
-- Greeks fetch: IB field codes 7308=delta, 7309=gamma, 7310=theta, 7311=vega, 7283=IV
-- Options get Greeks and underlying price attached before returning
-- SSE stream calls `tickle` on each iteration (keeps IB session alive)
-- CORS allows `localhost:3000` and `localhost:5173`
-- **NEW:** Per-account sync locks (threading.Lock dict) prevent concurrent refresh; returns 409 Conflict if already syncing
-- **NEW:** `reconcile_positions()` wraps DB changes in BEGIN EXCLUSIVE TRANSACTION for ACID semantics
-  - UPDATE existing positions, reset `is_closed=0`
-  - INSERT new positions from IB
-  - SOFT-DELETE: positions not in IB → `is_closed=1, closed_at=NOW()`
-  - UPDATE `accounts.last_sync` atomically
-  - All wrapped in transaction; rolls back on error
+- One shared `httpx.AsyncClient`, lazy-init, `verify=False` (self-signed cert on localhost:5000 only).
+- Greek field codes: `7308`=delta, `7309`=gamma, `7310`=theta, `7311`=vega, `7283`=IV, `31`=last price, `82`=day change, `83`=day change %.
+- The SSE loop tickles IB each iteration, keeping the session alive.
+- CORS allows `localhost:3000` and `localhost:5173` (dev only — prod is same-origin).
+- `sync_locks: dict[str, threading.Lock]` — one lock per account; `refresh` returns **409** rather
+  than queueing.
+- `reconcile_positions()` runs inside `BEGIN EXCLUSIVE TRANSACTION`: **UPSERT** every IB position
+  on `(account_id, conid)` — which also re-opens a previously closed row (`is_closed=0`) — then
+  soft-delete open rows missing from IB (`is_closed=1, closed_at=NOW()`) and bump
+  `accounts.last_sync`. Commit, or roll back and return the error string. The full IB payload is
+  stored in `raw_json`.
+- **Zero-position guard**: if IB returns an empty list, reconciliation is skipped entirely,
+  `last_sync` is *not* bumped, and the response has `skipped: true` (HTTP 200). An empty list would
+  otherwise soft-delete the whole portfolio. The UI shows a warning instead of "Fresh".
+- `fetch_positions_with_greeks()` (used by `/refresh`, the SSE stream and `/positions`) is
+  **strict**: a non-200 from IB raises `IBRequestError`, which `/refresh` maps to 401 (IB said
+  401/403) or 503. It never substitutes cached positions — the legacy cache holds every position
+  ever seen, and syncing from it used to re-open closed positions with stale prices.
+- `last_synced` in both `/cached` and `/refresh` responses comes from `accounts.last_sync`
+  (SQLite `YYYY-MM-DD HH:MM:SS`, naive UTC). `utc_now()` is the matching naive-UTC "now".
+- **Market cap comes from SEC EDGAR, not IB.** IB's snapshot field `7289` needs a fundamentals
+  subscription and is empty without one. `add_market_caps()` multiplies SEC-reported shares
+  outstanding (`dei:EntityCommonStockSharesOutstanding`, falling back to
+  `CommonStockSharesOutstanding`, then diluted weighted average) by IB's price. Share counts are
+  cached in the `share_counts` table for 7 days, misses included (ETFs, foreign listings never
+  get a cap). It runs in two places: during sync (`raw.marketCap`) and on **every `/cached`
+  read** (`add_market_caps_to_rows()` → `market_cap`, from the stored prices), so the filter
+  works offline. A `/cached` read waits at most `MARKET_CAP_LOAD_BUDGET` (8 s) for SEC; past
+  that it answers without caps and the lookup finishes in the background. `SEC_USER_AGENT` env var overrides the contact header SEC requires.
+- Two databases coexist: `ib_positions.db` (the real store) and `ib_cache.db` (legacy raw-JSON
+  cache, never pruned). The cache now only backfills *missing fields* (Greeks, underlying price)
+  on live data and serves the P&L fallback.
 
-### Database (`init_db.py` - NEW FILE)
+---
 
-SQLite schema for offline-first positions storage. Run once at startup: `python init_db.py`
+## Database (`init_db.py`)
 
-**accounts table:**
-```sql
-CREATE TABLE accounts (
-    id INTEGER PRIMARY KEY,
-    account_id TEXT UNIQUE NOT NULL,
-    account_name TEXT,
-    last_sync TIMESTAMP,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-)
-```
+Idempotent — `main.py` calls it on import, and `python init_db.py` is safe to re-run. The
+schema version lives in `PRAGMA user_version` (currently **2**).
 
-**positions table:**
-```sql
-CREATE TABLE positions (
-    id INTEGER PRIMARY KEY,
-    conid INTEGER UNIQUE NOT NULL,        -- IB contract ID (unique key)
-    symbol TEXT NOT NULL,
-    type TEXT NOT NULL,                   -- 'STK', 'OPT', etc.
-    quantity REAL NOT NULL,               -- REAL type (supports fractional shares: 10.5)
-    avg_price REAL,
-    current_price REAL,
-    market_value REAL,
-    pnl REAL,
-    pnl_pct REAL,
-    delta REAL,                           -- Greeks (options only, NULL for stocks)
-    gamma REAL,
-    theta REAL,
-    vega REAL,
-    iv REAL,                              -- Implied Volatility (decimal 0.25 or percentage)
-    expiry_date TEXT,                     -- Options only; NULL for stocks
-    underlying_symbol TEXT,               -- Options only
-    underlying_conid INTEGER,             -- Options only
-    account_id TEXT NOT NULL,
-    is_closed BOOLEAN DEFAULT 0,          -- Soft-delete flag (never hard-delete)
-    closed_at TIMESTAMP,                  -- When marked closed
-    synced_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    FOREIGN KEY (account_id) REFERENCES accounts(account_id)
-)
+**accounts**: `id`, `account_id` (UNIQUE), `account_name`, `last_sync`, `created_at`
 
--- Indexes for query performance
-CREATE INDEX idx_conid ON positions(conid)
-CREATE INDEX idx_account_id ON positions(account_id)
-CREATE INDEX idx_is_closed ON positions(is_closed)
-```
+**positions**: `id`, `conid`, `symbol`, `type`, `quantity` (**REAL**, fractional shares),
+`avg_price`, `current_price`, `market_value`, `pnl`, `pnl_pct`, `delta`, `gamma`, `theta`, `vega`,
+`iv`, `expiry_date`, `underlying_symbol`, `underlying_conid`, `account_id` (FK), `is_closed`
+(soft-delete flag), `closed_at`, `synced_at`, `created_at`, `updated_at`, `raw_json` (IB payload).
+**`UNIQUE (account_id, conid)`**.
 
-**Key Design Points:**
-- `quantity REAL`: Supports fractional shares (e.g., 10.5 shares of VTI)
-- `is_closed BOOLEAN`: Soft-delete pattern (mark closed instead of deleting; query filters `WHERE is_closed=0`)
-- `conid UNIQUE`: Contract ID is unique key; prevents duplicates
-- `delta/gamma/theta/vega/iv` are optional (NULL for non-options)
-- `last_sync` on accounts table tracks when positions were last refreshed from IB
+Indexes: `idx_conid`, `idx_account_id`, `idx_is_closed`.
 
-### Frontend (`App.jsx`)
+**Migration v1 → v2** runs automatically the first time the new code opens an old database: it
+copies the file to `ib_positions.db.pre-v2.bak` (gitignored), rebuilds `positions` with the
+compound key and `raw_json` inside one transaction, and keeps every row (tested on a copy of the
+live DB: 79/79 rows identical). v1 had `conid UNIQUE` globally, which broke re-opening a closed
+contract and holding one contract in two accounts.
 
-Single-file React app (no router, no state library). Inline CSS via `<style>` tag (IBM Plex Mono/Sans, dark theme).
+Design points: closed positions are **never hard-deleted** (queries filter `WHERE is_closed=0`, the
+history stays for audit); `is_fresh` means `last_sync` is under 1 hour old.
 
-**Offline-First State Flow (NEW):**
-1. `init()` — checks `/api/auth/status`; if not authenticated, polls every 5s
-2. Once authenticated, **loads positions from DB** via `GET /api/account/{id}/positions/cached` (immediate display)
-3. Calculates `is_fresh` flag: `true` if `last_sync < 1 hour ago`, else `false`
-4. Opens `EventSource` to `/api/stream/{accountId}` for live updates (secondary)
-5. On button click, `handleRefresh()` → `POST /api/account/{id}/refresh`:
-   - Acquires per-account lock (returns 409 if already syncing)
-   - Syncs with IB via `fetch_positions_with_greeks()`
-   - Reconciles DB (add/update/soft-delete)
-   - Updates `is_fresh=true`, shows toast with sync counts
-   - On 401: shows login modal, opens IB login in new tab, sets `sessionStorage.ib_login_pending` for auto-retry
-6. Keepalive: POSTs `/api/auth/tickle` every 55s
-7. Falls back to `MOCK_POSITIONS` + `MOCK_PNL` if backend unreachable (demo mode)
+---
 
-**New State Variables:**
-- `lastSynced` — timestamp of last DB refresh
-- `isFresh` — boolean flag (true if synced < 1h ago)
-- `openCount` / `closedCount` — position counts
-- `refreshing` — button loading state
-- `modalVisible` / `modalContent` — login error modal
-- `toast` — {type, message} notification
+## Frontend (`App.jsx`)
 
-**Table Filtering (NEW):**
-- `StocksTable` and `OptionsTable` filter `positions.filter(p => !p.is_closed)` to hide closed positions
-- Status bar shows: `{openCount} open · {closedCount} closed`
+Single file, no router, no state library. Inline CSS via a `<style>` tag (IBM Plex Mono/Sans, dark).
 
-Key components:
-- `StocksTable` — equities/ETFs with return % column
-- `OptionsTable` — options grouped by underlying+expiry, with `detectStrategy()`, sortable columns, collapsible multi-leg groups, risk badges (🔴/🟡)
-- `DeltaSummary` — per-underlying and net delta chips
-- `DeltaBar` — inline delta visual bar (color logic: short→red when |δ|>0.3, long→red when |δ|<0.2)
-- `IVCell` — IV % with color heat (orange >50%, yellow >30%)
+**Boot sequence (`init()`):**
+1. `GET /api/accounts/local` → select the first cached account → `GET .../positions/cached` →
+   render. No IB involved; works with the gateway down.
+2. `GET /api/auth/status` → if not logged in, keep the cached dashboard up with a yellow
+   "IB is not logged in" banner and poll every 5 s (`startAuthPoll`). The full-screen login overlay
+   only appears when there is **no** cached data.
+3. Logged in → `GET /api/accounts` (keeps the current selection if IB lists it) → open the
+   `EventSource` → tickle `/api/auth/tickle` every 55 s.
 
-#### Strategy Detection & Multi-Leg Handling
+Backend unreachable → the overlay says so. (`MOCK_POSITIONS` / `MOCK_PNL` and `usingMock` still
+exist but nothing turns demo mode on; they are handy as Playwright fixtures.)
 
-`calcMultiplier(legs)` — computes the GCD of absolute position quantities. For a 3× Iron Condor (each leg qty ±3) this returns 3.
+**Position shape.** Components read IB's raw field names — `contractDesc`, `assetClass`,
+`position`, `mktPrice`, `mktValue`, `avgCost`, `unrealizedPnl`, `putOrCall`, `strike`,
+`underlyingPrice`. `toView()` maps DB rows to that shape: it spreads `raw` (the stored IB payload)
+and fills gaps from DB columns; for pre-v2 rows without `raw`, `putOrCall` / `strike` / expiry come
+from the OCC code in the description (`parseOcc()`), and `underlyingPrice`, `dailyPnl`,
+`realizedPnl` show `—` until the next sync. Rows already in IB shape (stream, mocks) pass through.
 
-`detectStrategy(legs)` — normalizes all legs to ±1 via `Math.sign()` before pattern matching, so multi-contract positions detect correctly regardless of quantity. Recognized strategies:
+**Timestamps.** `parseUtc()` appends `Z` to the backend's naive-UTC strings before `new Date()`,
+so "last synced" shows in local time.
+
+**Refresh** (`handleRefresh`) maps status codes to UI:
+
+| Status | UI |
+|---|---|
+| 200 | re-read `/cached` (positions, counts, last-synced from one source), green toast with counts |
+| 200 + `skipped` | orange toast "IB returned no positions — nothing changed"; stays `⚠ Cached` |
+| 409 | blue toast, retry after 2 s, give up after 5 tries |
+| 503 | orange toast "IB Gateway unavailable. Showing cached data." |
+| 500 | red toast with the backend's `detail` |
+| 401 | drop to the cached/offline view, start the auth poll, show the login modal → **Open Gateway Login** opens `https://localhost:5000` in a popup and sets `sessionStorage.ib_login_pending` |
+
+**Post-login re-sync:** an effect waits until both `selectedAccount` and `authenticated` are set,
+then consumes `ib_login_pending` and calls `handleRefresh()` once. The auth poll is what flips
+`authenticated` back after the popup login.
+
+**State:** `lastSynced`, `isFresh`, `openCount`, `closedCount`, `hasCache`, `refreshing`,
+`modalVisible`, `modalContent`, `toast`; refs `selectedRef`, `loadedAccountRef`, `initRef`.
+
+**Status bar:** `✓ Fresh` (green) / `⚠ Cached` (orange), last-synced date + time (local),
+`{openCount} open · {closedCount} closed`, and the Refresh button.
+
+### Components
+
+- `StocksTable` — equities/ETFs with a return % column
+- `OptionsTable` — grouped by underlying + expiry; `detectStrategy()`, sortable columns,
+  collapsible multi-leg groups, risk badges (🔴/🟡)
+- `DeltaSummary` — titled **"Options act like"**: one chip per underlying showing the
+  share-equivalent delta (`delta × qty × 100`) as plain shares, e.g. `AXP +149 sh`. Skips
+  closed and zero-quantity options. Deliberately simple — the user found `Δ`, dollar delta and
+  "$ per 1%" confusing, and the $ figures were misleading for options near expiry. No NET chip
+  (share counts of different stocks don't add up). ⏳ marks an underlying with a leg expiring
+  today or tomorrow (`daysToExpiry ≤ 1`) — its delta is rough. **Sort: Biggest | A–Z**
+  (Biggest = |Δ| descending, so the order matches the numbers shown); not persisted. The ▾ title
+  folds the card to one line (`· N underlyings`); that state *is* persisted in `localStorage`
+  (`deltaSummaryCollapsed`). The ⓘ
+  toggles a short plain-language click popover that closes on blur (native `title` tooltips
+  only appear after a hover delay).
+- `TodayMovers` — top 5 gainers / losers by today's % move (or $ P&L), All/Stocks/Options.
+  % comes from `dayChangePct` (IB field 83, fetched by `fetch_day_changes()` at sync time),
+  falling back to `dailyPnl / (mktValue − dailyPnl)`. `dayChange`/`dayChangePct` are in
+  `LIVE_ONLY_FIELDS` and never backfilled from `ib_cache.db`. While authenticated, App polls
+  `/daychanges` every 30 s and overlays the result (`liveChanges`); a 429 pauses the poll 5 min.
+- `DeltaBar` — inline delta bar (short → red when |δ| > 0.3; long → red when |δ| < 0.2)
+- `IVCell` — IV % with colour heat (orange > 50 %, yellow > 30 %)
+- `FilterBar` — industry dropdown (IB `group`, grouped by `sector`; `&amp;` decoded) and
+  market-cap range chips (`CAP_BUCKETS`, billions, from `marketCap`, set at sync by
+  `add_market_caps()` in `main.py`). `applyFilters()` produces `shown`, which feeds every card and table except
+  Net Liquidation / Cash.
+
+Both tables filter `positions.filter(p => !p.is_closed)`.
+
+### Strategy detection
+
+`calcMultiplier(legs)` returns the GCD of absolute quantities (a 3× Iron Condor → 3).
+`detectStrategy(legs)` normalises every leg to ±1 via `Math.sign()` before matching, so
+multi-contract positions detect correctly at any size.
 
 | Pattern | Strategy |
 |---|---|
@@ -263,138 +342,71 @@ Key components:
 | 2 legs, same strike, opposite direction | Short Straddle |
 | 2 legs, different type, same direction | Strangle |
 | 2 legs, different type, opposite direction | Risk Reversal |
-| 4 legs, 2C+2P, 1 long+1 short each | Iron Condor |
+| 4 legs, 2C+2P, 1 long + 1 short each | Iron Condor |
 | 3 legs | Butterfly / BWB |
 | N legs | N-Leg |
 
-The strategy badge shows the multiplier when > 1: e.g., **"Iron Condor ×3"**.
+The badge shows the multiplier when > 1 — e.g. **Iron Condor ×3**.
 
-#### Multi-Leg Column Rules
+**Multi-leg column rule:** Exposure, Max Profit and % Profit are shown on the **group summary row**
+and on **standalone single-leg rows**, but are always **—** on expanded child legs — they are only
+meaningful at the strategy level.
 
-- **Group summary row**: shows Exposure, Max Profit, and % Profit for the combined position
-- **Expanded child leg rows**: Exposure, Max Profit, and % Profit are always **—** (these are only meaningful at the strategy level, not per-leg)
-- **Single-leg rows** (not part of a group): show their own Exposure, Max Profit, and % Profit normally
+`strategyExposure(strategy, legs)` and the % Profit column:
 
-Risk scoring: `|delta| × sqrt(30/DTE) × (1 + IV)` — danger ≥ 1.0, warning ≥ 0.55.
-
-**Status Bar Updates (NEW):**
-- Fresh/Cached badge: "✓ Fresh" (green) if `is_fresh=true`, else "⚠ Cached" (orange)
-- Shows `last_synced` timestamp
-- Shows position counts: `{openCount} open · {closedCount} closed`
-- "Refresh" button triggers manual sync (calls `handleRefresh()`)
-- Toast notifications for success/error/retry messages (4s auto-dismiss)
-- Login modal on 401 with "Open Gateway Login" button
-
----
-
-## IB Gateway Config (`root/conf.yaml`)
-
-- Port: 5000, SSL enabled
-- `proxyRemoteHost`: `https://api.ibkr.com`
-- `svcEnvironment`: `v1`
-- CORS: `origin.allowed: "*"`
-- IP allowlist: `192.*`, `131.216.*`, `127.0.0.1`
-
----
-
-## Prerequisites
-
-| Dependency | Version | Notes |
+| Row | Exposure | % Profit |
 |---|---|---|
-| Java | 11+ (25 installed) | Eclipse Adoptium JDK 25 at hardcoded path in start.bat |
-| Python | 3.11+ | For `main.py` (uses `list[int]` type hints) |
-| Node.js | 18+ | For Vite + React |
-| IB Account | paper or live | Paper account works for testing |
+| Iron Condor | put-wing width × qty × 100 | Max Profit ÷ Exposure |
+| Spread | strike width × qty × 100 | Max Profit ÷ Exposure |
+| Straddle / Strangle | short strike × qty × 100 | Max Profit ÷ Exposure |
+| Single short leg | strike × qty × 100 (assignment notional) | Max Profit ÷ Exposure |
+| Single long leg | `avgCost × qty` — premium paid = max loss (falls back to `|mktValue|`) | Unrealized P&L ÷ premium paid |
+
+The long-leg % Profit is a return on cost, not a return on risk — a long option has no capped
+max profit, so Max Profit stays `—` for it.
+
+**Strikes are strings in IB's payload** (`"strike": "735"`). `toView()` converts them for DB rows,
+but stream rows pass through untouched, so every strike read in `OptionsTable` goes through
+`Number()`. Don't test `p.strike` for truthiness or compare it raw.
+
+**Opened column.** IB's Client Portal API has no position open date. The column is the
+**earliest fill per conid** from `GET /api/account/{id}/trades`, which the backend requests with
+`days=7` — IB's maximum (the default is today only). Times come from `trade_time_r` (epoch ms),
+falling back to parsing `trade_time` (`YYYYMMDD-HH:MM:SS`, UTC); fills for other accounts are
+ignored. Positions opened more than 7 days ago show `—`; nothing persists the date yet.
+
+Risk score: `|delta| × sqrt(30/DTE) × (1 + IV)` — danger ≥ 1.0, warning ≥ 0.55.
 
 ---
 
 ## Testing
 
-### Automated API Tests
-
-**File:** `tests/test_api.py`
-
-Run all tests:
-```bash
-python tests/test_api.py
-```
-
-Run specific test:
-```bash
-python tests/test_api.py 1      # GET /cached
-python tests/test_api.py 4      # POST /refresh
-python tests/test_api.py 9      # Closed position filtering
-python tests/test_api.py 10     # Fractional shares
-```
-
-**Test Coverage (10 tests, all automated):**
-1. GET /cached endpoint response
-2. POST /initialize account creation
-3. GET /ib/status proxy
-4. POST /refresh without IB
-5. is_fresh flag calculation
-6. 409 Conflict detection (concurrent refresh)
-7. Database schema verification
-8. /health endpoint
-9. Closed position filtering (`is_closed=1`)
-10. Fractional share support (REAL type)
-
-**Result:** 10/10 PASSED ✓
-
-### PowerShell Test Runner
-
-**File:** `tests/test-runner.ps1`
-
-Run all tests:
 ```powershell
-.\tests\test-runner.ps1
+pip install -r requirements-dev.txt   # test_api.py needs `requests`
+
+python tests\test_integration.py      # 15 tests: schema, migration, reconcile, /refresh vs fake IB
+python tests\test_api.py              # 10 API tests — REQUIRES a backend on :8000
+python tests\test_api.py 4            # single test by number
+.\tests\test-runner.ps1               # both of the above (API suite only if :8000 is up)
 ```
 
-Run specific test:
-```powershell
-.\tests\test-runner.ps1 1      # GET /cached
-.\tests\test-runner.ps1 6      # 409 detection
-```
+`deploy.ps1` runs both suites automatically and starts a temporary backend for `test_api.py`.
+Neither needs the IB Gateway (15/15 and 10/10 with it down). `test_integration.py` fakes the
+gateway with `httpx.MockTransport` and points `main.NEW_DB_PATH` / `main.DB_PATH` at temp files,
+so it covers 401/503 mapping, the no-resurrection rule, `skipped`, and `/api/accounts/local`
+without touching real data. *Importing* `main` still runs `init_db()` on the `ib_positions.db` in
+the working directory, which migrates it to v2 if needed (with a backup).
 
-### Manual Frontend Tests
+**Heads-up:** `test_api.py` writes a `DU123456` account into the `ib_positions.db` in the current
+working directory — normally the real one. Run it via `deploy.ps1` (which backs the DB up and
+restores it), or run backend + tests from a scratch directory holding copies of `main.py` and
+`init_db.py`.
 
-**File:** `tests/test-scenarios.md`
+Docs: `tests/README.md` (the reference) and `tests/test-scenarios.md` (12 manual browser
+scenarios). `RUN_TESTS.md`, `TEST_EXECUTION_GUIDE.md` and `TESTING_CHECKLIST.md` are superseded.
 
-12 manual test scenarios for browser verification:
-1. Load with cached data
-2. Manual refresh button
-3. 409 rapid refresh
-4. is_fresh calculation
-5. Modal visibility (401)
-6. Toast auto-dismiss
-7. Closed position filtering
-8. Greek display for options
-9. Fractional shares display
-10. SSE stream updates
-11. Network error handling
-12. LocalStorage flags
-
-**Execution Guide:** `tests/TEST_EXECUTION_GUIDE.md`
-
-All test scripts and documentation files in `tests/` folder:
-- `tests/test_api.py` — 10 automated API tests
-- `tests/test-runner.ps1` — PowerShell test harness
-- `tests/test-scenarios.md` — 12 manual frontend test scenarios
-- `tests/TESTING_CHECKLIST.md` — Detailed test checklist
-- `tests/TEST_EXECUTION_GUIDE.md` — Complete guide with expected results
-- `tests/RUN_TESTS.md` — Quick reference and test commands
-- `tests/README.md` — Test directory overview
-
-### Playwright Integration (Optional)
-
-UI changes can also be verified with Playwright (installed as a devDependency):
-
-```powershell
-npx playwright install chromium   # one-time setup
-node test_amzn.mjs                # example test script
-```
-
-Use route interception to inject mock positions when the live IB session has no data:
+Playwright is a devDependency for UI checks. Intercept the stream to inject fixtures when the live
+session is empty:
 
 ```js
 await page.route('**/api/stream/**', route => route.fulfill({
@@ -406,97 +418,80 @@ await page.route('**/api/stream/**', route => route.fulfill({
 
 ---
 
+## Prerequisites
+
+| Dependency | Version | Notes |
+|---|---|---|
+| Java | 11+ | `_launch_gateway.bat` uses `java` from PATH; set `IB_JAVA` to override |
+| Python | 3.11+ | `main.py` uses `dict[str, ...]` / `list[int]` type hints |
+| Node.js | 18+ | Vite 5 + React 18 |
+| IB account | paper or live | Paper works identically for testing |
+
+---
+
 ## Known Issues / Quirks
 
-- `README.md` file structure is wrong — it shows `backend/` and `frontend/` subdirectories that don't exist; everything is at root
-- `start.bat` has a hardcoded Eclipse Adoptium JDK 25 path — update if Java moves
-- IB Gateway uses a self-signed cert; backend disables SSL verification (`verify=False`) for the localhost:5000 connection only
-- IB sessions expire after ~24h — re-login at `https://localhost:5000` to renew
-- IV from IB may come as decimal (0.29) or percentage (29.34); `normalizeIV()` handles both cases
-- `src/main.jsx` imports `../App.jsx` — App.jsx must stay at repo root
-- Groups are formed by `sym + expiry`; if same-direction legs share an expiry they are split into individual rows (no false multi-leg grouping)
-- **Offline-First (NEW):** Database file is `ib_positions.db` (separate from old cache `ib_cache.db`); initialize with `python init_db.py`
-- **Soft-Delete (NEW):** Closed positions are NOT deleted from DB (is_closed=1); query filters them out but data is preserved for audit
-- **Sync Locks (NEW):** Concurrent refresh requests on same account return 409 Conflict; retry after ~2s
-- **Fresh Calculation (NEW):** is_fresh flag is `true` if `last_sync < 1 hour ago`; stored in `accounts.last_sync` TIMESTAMP
+**Data model**
+- Two databases coexist by design — `ib_positions.db` (real store) and `ib_cache.db` (legacy raw
+  JSON: field backfill for live data, P&L fallback). Don't confuse them.
+- Both are gitignored, as are migration backups (`*.db.*`, `*.bak`). Never commit them: they
+  contain live position data. `deploy.ps1` phase 1 hard-fails if any of them is tracked.
+- `ib_positions.db` is the only record of closed positions. Back it up; don't delete it to reset.
+- Rows synced before schema v2 have no `raw_json`, so the UI derives option fields from the OCC
+  code and shows `—` for underlying price / daily P&L until the next Refresh fills them in.
+
+**Sync**
+- Concurrent refresh on one account → **409 Conflict**; the frontend retries up to 5 times.
+- Empty IB position list → sync skipped (`skipped: true`), nothing changed, `last_sync` untouched.
+- IB's `/portfolio/{id}/positions` also lists positions **closed earlier the same day, with
+  `position: 0`**. `is_flat()` treats those as closed: never inserted, soft-deleted if open. The
+  empty-list guard runs on IB's raw list, so a day where *everything* was closed still syncs. The
+  SSE handler in `App.jsx` drops qty-0 rows too.
+- `is_fresh` compares naive UTC (`utc_now()`) with SQLite's `CURRENT_TIMESTAMP` (also naive UTC).
+  Don't swap either for a local clock.
+- The live stream and the DB can briefly disagree: the stream shows live IB data every 600 s but
+  does not write to SQLite; only **Refresh** updates the stored positions and `last_sync`.
+
+**Gateway**
+- Self-signed cert on `localhost:5000`; the backend sets `verify=False` for that host only.
+- IB sessions expire after ~24 h — re-login at `https://localhost:5000`. Refresh then returns 401
+  and the UI walks you through the login and re-syncs on its own.
+- `_launch_gateway.bat` finds `java` on PATH (set `IB_JAVA` to force one). It used to hardcode a
+  versioned JDK folder, which broke when Adoptium auto-updated and deleted it. Keep it CRLF —
+  cmd misparses LF-only batch files with parenthesised blocks.
+- The SSE stream sleeps **600 s** between pushes. Manual Refresh is the real update path.
+- No app-level auth: the backend trusts anything that can reach it. `run.ps1` binds uvicorn to
+  `127.0.0.1` (the default) — never start it with `--host 0.0.0.0`.
+
+**Frontend**
+- `src/main.jsx` imports `../App.jsx` — App.jsx must stay at the repo root.
+- IV arrives as a decimal (0.29) or a percentage (29.34); `normalizeIV()` handles both.
+- The underlying symbol has different field names per source: the live stream (raw IB payload,
+  passed through `toView()` untouched) uses `undSym`; DB rows and mocks use `underlyingSymbol`.
+  Always go through `underlyingOf(p)` (→ `undSym` → OCC code → first word of `contractDesc`).
+  Reading `underlyingSymbol` directly lumped every option under one `?` delta chip.
+- Groups key on `sym + expiry`; same-direction legs sharing an expiry are split into individual
+  rows to avoid false multi-leg grouping.
+- `OptionsTable` hides expired contracts, so a stale cache can show far fewer options than
+  `open_count` until the next Refresh closes them.
+
+**Repo**
+- `dist/`, `build/`, `root/`, `bin/`, `doc/` are the **vendored IB Gateway distribution** and are
+  tracked on purpose. `build/` is ~11 MB — don't "clean it up".
+- `web/` is build output and gitignored; `dist/` is *not* the frontend build (that name was taken
+  by the gateway JAR, which is why `vite.config.js` sets `outDir: "web"`).
+- `start.bat`, `restart_backend.bat` and `start_backend.bat` predate `run.ps1` and are kept only
+  as fallbacks. `start_backend.bat` hardcodes a user-specific uvicorn path.
+- Other leftovers at the root: `run_claude.bat` (launches `npx claude`), `verify-fix.js` (one-off
+  Playwright check for Iron Condor grouping), and `backend.log` / `error.log` / `output.log`
+  (gitignored runtime logs).
+- `design/` holds the original spec and implementation plan. Both carry a status header listing
+  where the code diverged — read that before treating them as current.
 
 ---
 
-## Changes Made (Offline-First Implementation)
+## Review Skills (call as needed)
 
-### New Files Created
-
-| File | Purpose |
-|---|---|
-| `init_db.py` | Initialize SQLite schema (accounts + positions tables); run once: `python init_db.py` |
-| `tests/test_api.py` | 10 automated API tests; run all: `python tests/test_api.py` |
-| `tests/test-runner.ps1` | PowerShell test harness; run: `.\tests\test-runner.ps1` |
-| `tests/test-scenarios.md` | 12 manual frontend test scenarios (browser-based) |
-| `tests/TESTING_CHECKLIST.md` | Detailed test checklist with success criteria |
-| `tests/TEST_EXECUTION_GUIDE.md` | Complete guide for running and interpreting tests |
-| `tests/RUN_TESTS.md` | Quick reference with test commands |
-| `tests/README.md` | Test directory overview |
-
-### Modified Files
-
-**main.py (backend):**
-- Added `import init_db` and `import threading`
-- Added `DB_PATH = "ib_positions.db"` constant
-- Added `get_db()` helper returning SQLite connection with Row factory
-- Added `sync_locks` dict and `get_sync_lock(account_id)` for per-account threading.Lock
-- Added `normalize_ib_position(ib_pos)` to map IB fields → DB columns
-- Added `reconcile_positions(db_positions, ib_positions, account_id, db)` with ACID transaction logic:
-  - BEGIN EXCLUSIVE TRANSACTION
-  - UPDATE existing positions (reset `is_closed=0`, sync prices/Greeks)
-  - INSERT new positions
-  - SOFT-DELETE (mark `is_closed=1`) for positions no longer in IB
-  - UPDATE `accounts.last_sync`
-  - Commit or rollback with error handling
-- Added 4 new endpoints:
-  - `GET /api/account/{id}/positions/cached` — load from DB
-  - `POST /api/account/{id}/refresh` — sync with IB
-  - `POST /api/account/{id}/initialize` — create account
-  - `GET /api/ib/status` — proxy IB auth status
-
-**App.jsx (frontend):**
-- Added state: `lastSynced`, `isFresh`, `openCount`, `closedCount`, `refreshing`, `modalVisible`, `modalContent`, `toast`
-- Modified `init()` to load from DB first: `GET /cached` after auth
-- Added `handleRefresh()` with useCallback:
-  - Acquires lock (handles 409 retry logic with max retries=5)
-  - Handles 401 (shows modal, opens login tab, sets `ib_login_pending` flag)
-  - Shows toast with sync counts on success
-- Added `useEffect` for auto-retry after IB login via sessionStorage check
-- Added CSS for modal-overlay, modal, modal-buttons, toast with animations
-- Modified status bar to show: fresh/cached badge, last synced time, open/closed counts, refresh button
-- Added table filtering: `positions.filter(p => !p.is_closed)` in StocksTable and OptionsTable
-
-### Database Changes
-
-New SQLite database file: `ib_positions.db`
-
-**Tables:**
-- `accounts` (account_id, last_sync, created_at)
-- `positions` (conid [UNIQUE], symbol, type, quantity [REAL], prices, Greeks, is_closed [BOOLEAN], closed_at)
-
-**Indexes:**
-- `idx_conid` on positions(conid)
-- `idx_account_id` on positions(account_id)
-- `idx_is_closed` on positions(is_closed)
-
-Key design:
-- REAL type for quantity (supports fractional shares: 10.5)
-- Soft-delete via is_closed flag (never hard-delete)
-- conid is UNIQUE (prevents duplicate contracts)
-- FOREIGN KEY to accounts table
-
----
-
-## Review Skills (Call as Needed)
-
-These skills are available to review different aspects of changes — invoke only when relevant, do not auto-import:
-
-- **`/design-review`** — Review technical specifications, architecture designs, API contracts, and system changes. Use for backend specs, database migrations, multi-layer system design, and frontend architecture changes.
-
-- **`/code-review`** — Efficient senior-level code review focused on correctness, regressions, edge cases, maintainability, security, and production risk. Use after code changes to catch bugs and simplify opportunities before merging.
-
-- **`/implementation-plan-review`** — Validates implementation plans for rollout safety, dependency sequencing, migration safety, spec coverage, operational readiness, and rollback strategy. Use after a spec is approved and before code changes begin.
+- **`/spec-review`** — technical specs, architecture, API contracts, DB migrations.
+- **`/code-review`** — correctness, regressions, edge cases, security, production risk.
+- **`/implementation-plan-review`** — rollout safety, sequencing, migration safety, rollback.

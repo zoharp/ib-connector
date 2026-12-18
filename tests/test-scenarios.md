@@ -1,205 +1,175 @@
 # Manual Frontend Test Scenarios
 
-Run these in your browser while frontend is running on http://localhost:5173
+Run these in the browser against `http://localhost:5173` (dev, `.\run.bat`) or
+`http://localhost:8000` (prod, `.\run.bat -Prod`).
 
-## Test 1: Load with Cached Data
-**Steps:**
-1. Open DevTools (F12)
-2. Go to Network tab
-3. Open http://localhost:5173
-4. Check browser console for errors
+## Notes
 
-**Expected:**
-- ✓ Page loads immediately (no spinner > 1s)
-- ✓ "⚠ Cached" badge visible
-- ✓ "0 open positions" shows
-- ✓ EventSource connection visible in Network tab
-- ✓ No console errors
+- The dashboard renders from SQLite first. With the gateway down or logged out you get the cached
+  positions plus a yellow **"IB is not logged in"** banner; the full-screen login overlay only
+  appears when the database is empty.
+- Rows synced before schema v2 lack the stored IB payload, so their underlying price, daily P&L
+  and realized P&L show `—` until the next Refresh.
+- Expired options are hidden from the Options table even while still open in the database.
 
-**Verify:** Check DevTools → Network → filter "stream" → should see EventSource connection
+## Test data
 
----
+Rows must belong to the account the dashboard selects — the **first account** returned by
+`/api/accounts` — not `DU123456`. `sqlite3.exe` usually isn't installed; use Python. Back up
+`ib_positions.db` first.
 
-## Test 2: Manual Refresh (IB Offline)
-**Steps:**
-1. Click the "Refresh" button in status bar
-2. Watch for response
-
-**Expected:**
-- ✓ Button shows "Syncing..." (briefly)
-- ✓ Toast appears: "Synced: 0 added, 0 updated, 0 removed"
-- ✓ No errors in console
-
----
-
-## Test 3: 409 Rapid Refresh
-**Steps:**
-1. Click "Refresh" button
-2. Click again immediately (within 1 second)
-3. Watch console and UI
-
-**Expected:**
-- ✓ First sync starts: "Syncing..."
-- ✓ Second click: toast shows "Sync in progress. Retrying..."
-- ✓ Auto-retry happens after ~2 seconds
-- ✓ Final toast shows sync result
-
----
-
-## Test 4: Check isFresh Calculation
-**Steps:**
-1. Get timestamp from GET /cached response
-2. Calculate: `now - timestamp > 1 hour`
-3. Check "✓ Fresh" vs "⚠ Cached" badge
-
-**Expected:**
-- ✓ Fresh (< 1h): green "✓ Fresh" badge
-- ✓ Stale (> 1h): orange "⚠ Cached" badge
-
-**Verify:** Use Network tab to see:
-```json
-{
-  "is_fresh": true,
-  "last_synced": "2026-06-05 01:54:37"
-}
+```powershell
+copy ib_positions.db ib_positions.backup.db
+python -c "import sqlite3; c=sqlite3.connect('ib_positions.db'); c.execute(\"INSERT INTO positions (conid, symbol, type, quantity, account_id) VALUES (77777, 'VTI', 'STK', 10.5, 'U1234567')\"); c.commit()"
 ```
 
+Remove test rows afterwards with `DELETE FROM positions WHERE conid IN (12345, 77777, 99999)`.
+
 ---
 
-## Test 5: Modal Visibility
+## Test 1: Load with cached data
 **Steps:**
-1. Mock a 401 response for /refresh
-   - DevTools → right-click on fetch → Override response
-   - Set status 401, body `{"detail":"Unauthorized"}`
-2. Click "Refresh" button
-3. Check modal appears
+1. Stop the gateway (or `.\run.bat -NoGateway`). Open DevTools (F12) → Network.
+2. Open the dashboard.
 
 **Expected:**
-- ✓ Modal overlay shows
-- ✓ Title: "IB Session Expired"
-- ✓ "Open Gateway Login" button visible
-- ✓ "Cancel" button closes modal
+- Positions render immediately from SQLite — no login overlay.
+- Yellow banner "IB is not logged in — showing positions from the last sync".
+- Status bar: `⚠ Cached · <date, time>` and `N open · M closed`.
+- Network: `GET /api/accounts/local`, `GET .../positions/cached`, then `/api/auth/status` polled
+  every 5 s. **No** EventSource until IB is logged in.
+- No console errors.
+
+**With a live session:** badge `● LIVE`, no banner, and an EventSource on `/api/stream/{id}`.
+**With the backend down:** the overlay says the backend isn't reachable.
 
 ---
 
-## Test 6: Toast Auto-Dismiss
-**Steps:**
-1. Click "Refresh" button
-2. Watch the toast message
-3. Count seconds until it disappears
+## Test 2: Refresh with the gateway down
+**Steps:** stop the gateway (or start with `.\run.bat -NoGateway`), then click **↺ Refresh**.
 
 **Expected:**
-- ✓ Toast appears on screen
-- ✓ Auto-dismisses after ~4 seconds
-- ✓ No manual close needed
+- Button shows `Syncing…`, then returns to `↺ Refresh`.
+- Orange toast: **"IB Gateway unavailable. Showing cached data."** (backend returned 503).
+- Database unchanged.
+
+## Test 2b: Refresh with a live session
+**Expected:** green toast `Synced: +A added, U updated, R removed`; badge `✓ Fresh`.
 
 ---
 
-## Test 7: Closed Position Filtering
-**Setup:** Manually add a closed position to DB:
-```bash
-sqlite3 ib_positions.db "INSERT INTO positions (conid, symbol, type, quantity, account_id, is_closed, closed_at) VALUES (12345, 'TEST', 'STK', 10, 'DU123456', 1, CURRENT_TIMESTAMP)"
+## Test 3: 409 rapid refresh
+**Steps:** click **Refresh** twice within a second (a live session makes the sync slow enough).
+
+**Expected:**
+- Second click: blue toast `Sync in progress. Retrying...`; it retries every 2 s.
+- After 5 failed retries: red toast `Sync stuck. Please try again manually.`
+- Otherwise the final toast shows the sync result.
+
+---
+
+## Test 4: Freshness badge
+**Steps:** read `last_synced` from the `/cached` response in the Network tab.
+
+**Expected:**
+- `is_fresh` is `true` only when `last_synced` (UTC) is under 1 hour old.
+- `✓ Fresh` green / `⚠ Cached` orange matches `is_fresh`.
+- The displayed date/time is local time (the backend stores UTC).
+
+---
+
+## Test 5: Login modal
+**Steps:** with the gateway running but **not** logged in (or after the ~24 h session expiry),
+click **Refresh**. (To fake it, override the `/refresh` response with status 401 in DevTools.)
+
+**Expected:**
+- Modal titled **IB Session Expired** with **Open Gateway Login** and **Cancel**.
+- The dashboard stays up, switching to the yellow "not logged in" banner.
+- **Open Gateway Login** opens `https://localhost:5000` in a popup and sets
+  `sessionStorage.ib_login_pending = "true"`.
+- **Cancel** closes the modal.
+
+---
+
+## Test 6: Toast auto-dismiss
+**Expected:** any toast disappears after ~4 seconds with no click.
+
+---
+
+## Test 7: Closed-position filtering
+**Setup:**
+```powershell
+python -c "import sqlite3; c=sqlite3.connect('ib_positions.db'); c.execute(\"INSERT INTO positions (conid, symbol, type, quantity, account_id, is_closed, closed_at) VALUES (12345, 'TEST', 'STK', 10, 'U1234567', 1, CURRENT_TIMESTAMP)\"); c.commit()"
 ```
 
-**Steps:**
-1. Reload page
-2. Check Stocks table
-3. Look for "TEST" position
+**Steps:** reload the page.
 
 **Expected:**
-- ✓ TEST position NOT in Stocks table
-- ✓ Status bar shows: "0 open · 1 closed"
-- ✓ SQL query filtered by `is_closed=0`
+- `TEST` is not in either table and not in the `/cached` response.
+- Status bar closed count goes up by one.
 
 ---
 
-## Test 8: Greek Display for Options
-**Setup:** Manually add an option to DB:
-```bash
-sqlite3 ib_positions.db "INSERT INTO positions (conid, symbol, type, quantity, delta, gamma, theta, vega, iv, expiry_date, account_id) VALUES (99999, 'SPY 250620 C500', 'OPT', 1, 0.5, 0.02, -0.05, 0.1, 0.25, '2025-06-20', 'DU123456')"
-```
-
-**Steps:**
-1. Reload page
-2. Check Options table
-3. Look for Greeks columns (Δ Γ Θ Ν IV)
-
-**Expected:**
-- ✓ Options row shows Greeks: 0.5 | 0.02 | -0.05 | 0.1 | 25%
-- ✓ IV displays as percentage with color (orange if > 50%, yellow if > 30%)
+## Test 8: Greeks display for options
+**Expected (Options table):**
+- Δ Γ Θ ν shown to 4 decimals; missing values show `—`.
+- IV as a percentage; orange above 50 %, yellow above 30 %.
+- Stocks show no Greeks.
 
 ---
 
-## Test 9: Fractional Shares
-**Setup:** Add fractional share:
-```bash
-sqlite3 ib_positions.db "INSERT INTO positions (conid, symbol, type, quantity, account_id) VALUES (77777, 'VTI', 'STK', 10.5, 'DU123456')"
-```
-
-**Steps:**
-1. Reload page
-2. Look for VTI position
-3. Check Qty column
+## Test 9: Fractional shares
+**Setup:** the VTI insert under [Test data](#test-data).
 
 **Expected:**
-- ✓ Shows "10.50" (not rounded to 10 or 11)
-- ✓ Stored as REAL in database
+- `/cached` returns `"quantity": 10.5` — not 10 or 11.
+- The Equities table shows VTI with quantity 10.5 (whole numbers show without decimals).
 
 ---
 
-## Test 10: SSE Stream Updates (Keep-Alive)
-**Steps:**
-1. Open DevTools → Network
-2. Filter "stream"
-3. Expand the EventSource connection
-4. Watch for data messages
+## Test 10: SSE stream
+**Steps:** DevTools → Network → filter `stream` → open the EventSource → **EventStream** tab.
 
 **Expected:**
-- ✓ EventSource connection shows "active" or "connected"
-- ✓ Messages appear every ~5 seconds
-- ✓ Each message contains positions and pnl JSON
+- Opens only once IB is logged in.
+- One message immediately on connect, then one every **600 s** (10 min).
+- Each message is `{positions, pnl}` with live IB data, or `{error}` if IB failed — the backend
+  never substitutes cached positions. The stream doesn't write to SQLite; Refresh does.
+- The backend tickles the IB session on every iteration; the frontend also tickles every 55 s.
 
 ---
 
-## Test 11: Network Error Handling
-**Setup:** Disable network or mock error:
-1. DevTools → Network → Offline
-
-**Steps:**
-1. Click "Refresh" button
-2. Watch for error handling
+## Test 11: Network error handling
+**Steps:** DevTools → Network → **Offline**, then click **Refresh**.
 
 **Expected:**
-- ✓ Toast shows error message
-- ✓ Button returns to normal (not stuck in "Syncing...")
-- ✓ Can retry manually
+- Red toast `Sync failed: Failed to fetch`.
+- Button returns to `↺ Refresh` — not stuck on `Syncing…`.
+- Going back online and clicking Refresh works.
 
 ---
 
-## Test 12: LocalStorage Flags
-**Steps:**
-1. Open DevTools → Application → LocalStorage
-2. Look for `ib_login_pending` flag after 401 error
+## Test 12: Login-pending flag
+**Steps:** after Test 5, check DevTools → Application → **Session Storage**.
 
 **Expected:**
-- ✓ Flag exists after login modal (401 error)
-- ✓ Flag cleared after successful refresh post-login
+- `ib_login_pending = true` after clicking **Open Gateway Login**.
+- After logging in in the popup, within ~5 s the auth poll notices, the banner disappears, one
+  automatic Refresh runs (green toast), and the flag is cleared.
 
 ---
 
 ## Checklist
 
-- [ ] Test 1: Load with Cached Data — PASS
-- [ ] Test 2: Manual Refresh (IB Offline) — PASS
-- [ ] Test 3: 409 Rapid Refresh — PASS
-- [ ] Test 4: Check isFresh Calculation — PASS
-- [ ] Test 5: Modal Visibility — PASS
-- [ ] Test 6: Toast Auto-Dismiss — PASS
-- [ ] Test 7: Closed Position Filtering — PASS
-- [ ] Test 8: Greek Display for Options — PASS
-- [ ] Test 9: Fractional Shares — PASS
-- [ ] Test 10: SSE Stream Updates — PASS
-- [ ] Test 11: Network Error Handling — PASS
-- [ ] Test 12: LocalStorage Flags — PASS
-
-**Status:** Ready for manual testing
+- [ ] 1 Cached load
+- [ ] 2 Refresh, gateway down / 2b live
+- [ ] 3 409 rapid refresh
+- [ ] 4 Freshness badge
+- [ ] 5 Login modal
+- [ ] 6 Toast auto-dismiss
+- [ ] 7 Closed-position filtering
+- [ ] 8 Greeks
+- [ ] 9 Fractional shares
+- [ ] 10 SSE stream
+- [ ] 11 Network errors
+- [ ] 12 Login-pending flag

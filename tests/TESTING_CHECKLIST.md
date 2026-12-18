@@ -1,3 +1,7 @@
+> **Superseded — kept for history.** Use [README.md](README.md) for commands and
+> [test-scenarios.md](test-scenarios.md) for manual checks. The pass/fail status below is an old
+> snapshot, not the current state.
+
 # Manual Testing Checklist - Offline-First IB Dashboard
 
 ## Backend Status ✅
